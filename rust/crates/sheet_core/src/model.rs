@@ -427,6 +427,10 @@ pub enum Imported {
     Xls,
     /// A flat OpenDocument spreadsheet (`.fods`, one XML file).
     Fods,
+    /// An HTML or MHTML table exported as a spreadsheet (often `.xls`).
+    Html,
+    /// An Excel 2003 XML (SpreadsheetML) workbook (often `.xls` or `.xml`).
+    Xml2003,
 }
 
 impl Imported {
@@ -434,13 +438,15 @@ impl Imported {
         match self {
             Imported::Xls => "xls",
             Imported::Fods => "fods",
+            Imported::Html => "html",
+            Imported::Xml2003 => "xml",
         }
     }
 
     /// The format such a workbook is saved as.
     pub fn save_format(self) -> Format {
         match self {
-            Imported::Xls => Format::Xlsx,
+            Imported::Xls | Imported::Html | Imported::Xml2003 => Format::Xlsx,
             Imported::Fods => Format::Ods,
         }
     }

@@ -28,14 +28,57 @@ pub fn detect_format(bytes: &[u8], name: &str) -> Option<Format> {
         "tsv" | "tab" => Some(Format::Tsv),
         "csv" | "txt" => Some(Format::Csv),
         "xlsx" | "xlsm" | "xltx" | "xltm" => Some(Format::Xlsx),
-        "ods" => Some(Format::Ods),
+        "ods" | "ots" => Some(Format::Ods),
         _ => None,
     }
+}
+
+/// Whether bytes look like plain delimited text (CSV/TSV) saved with a legacy
+/// spreadsheet extension such as `.xls`. Rejects binary files and unstructured
+/// prose so corrupt `.xls` files still fail cleanly.
+fn looks_like_delimited_text(bytes: &[u8]) -> Option<bool> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let sample = &bytes[..bytes.len().min(64 * 1024)];
+    let is_utf16 = sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]);
+    if !is_utf16 {
+        // Reject NULs and non-whitespace control characters typical of corrupt binary files.
+        let control = sample
+            .iter()
+            .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            .count();
+        if control > 0 {
+            return None;
+        }
+    }
+    let (decoded, _) = doc_encoding::decode_detected(sample, doc_encoding::Encoding::WINDOWS_1252);
+    let text = decoded.text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().take(20).filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    // Require a consistent delimiter (`\t`, `,`, `;`) producing >= 2 fields.
+    for (delim, is_tsv) in [('\t', true), (',', false), (';', false)] {
+        let counts: Vec<usize> = lines.iter().map(|l| crate::csv::parse_records(l, delim, 1).pop().map_or(0, |r| r.len())).collect();
+        let cols = counts[0];
+        if cols >= 2 && counts.iter().filter(|&&c| c == cols).count() * 2 >= counts.len() {
+            return Some(is_tsv);
+        }
+    }
+    None
 }
 
 impl Workbook {
     /// Read a workbook from a file's bytes; `name` gives the extension.
     pub fn open(bytes: Vec<u8>, name: &str, date_order: DateOrder) -> Result<Workbook, SheetError> {
+        let ext = std::path::Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         // A flat OpenDocument spreadsheet is XML whatever its name: it is
         // read as the package it stands for, and saved as one.
         if let Some(mimetype) = doc_odf::flat_mimetype(&bytes) {
@@ -53,12 +96,42 @@ impl Workbook {
         if doc_cfb::is_cfb(&bytes) {
             return crate::xls::read(bytes, date_order);
         }
+        // SpreadsheetML 2003 XML (often saved as `.xls` or `.xml`).
+        if !bytes.starts_with(b"PK\x03\x04") && crate::xml2003::is_spreadsheet_ml_2003(&bytes) {
+            return crate::xml2003::read(&bytes, date_order);
+        }
+        // HTML and MHTML table exports (commonly saved as `.xls`, `.xlt`,
+        // `.xlsx`, `.mht`, or `.html`). Leave plain `.csv`/`.tsv` alone unless
+        // the file explicitly declares Excel HTML namespaces.
+        let is_delimited_ext = matches!(ext.as_str(), "csv" | "tsv" | "tab" | "txt");
+        if !bytes.starts_with(b"PK\x03\x04")
+            && ((!is_delimited_ext && crate::html::looks_like_html_or_mhtml(&bytes))
+                || crate::html::is_excel_html(&bytes))
+        {
+            return crate::html::read(&bytes, name, date_order);
+        }
         match detect_format(&bytes, name) {
             Some(Format::Xlsx) | Some(Format::Xlsm) => crate::xlsx::read(bytes, date_order),
             Some(Format::Ods) => crate::ods::read(bytes, date_order),
             Some(Format::Csv) => crate::csv::read(&bytes, name, false, date_order),
             Some(Format::Tsv) => crate::csv::read(&bytes, name, true, date_order),
-            None => Err(SheetError::Unsupported("This file is not a spreadsheet DocHelper can open.".into())),
+            None => {
+                // Web portals also export plain TSV/CSV with a `.xls` extension.
+                if matches!(ext.as_str(), "xls" | "xlt" | "et" | "ett") {
+                    if let Some(is_tsv) = looks_like_delimited_text(&bytes) {
+                        let mut wb = crate::csv::read(&bytes, name, is_tsv, date_order)?;
+                        wb.format = None;
+                        wb.imported = Some(Imported::Xls);
+                        wb.warnings.insert(
+                            0,
+                            "This file contains plain delimited text with a .xls extension. It will be saved as an Excel workbook (.xlsx)."
+                                .into(),
+                        );
+                        return Ok(wb);
+                    }
+                }
+                Err(SheetError::Unsupported("This file is not a spreadsheet DocHelper can open.".into()))
+            }
         }
     }
 
