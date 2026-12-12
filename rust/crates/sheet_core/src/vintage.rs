@@ -1,0 +1,681 @@
+//! Import older spreadsheets as a new workbook. Read only stored values.
+//! Never execute embedded scripts, formulas, links or database queries.
+use crate::numfmt::DateOrder;
+use crate::refs::{MAX_COLS, MAX_ROWS};
+use crate::{Cell, CellRef, Imported, Sheet, SheetError, Value, Workbook};
+use doc_encoding::Encoding;
+
+mod packaged;
+pub use packaged::package;
+
+type Result<T> = std::result::Result<T, SheetError>;
+fn damaged() -> SheetError {
+    SheetError::Corrupt("The spreadsheet has missing or invalid records.".into())
+}
+fn large() -> SheetError {
+    SheetError::TooLarge("The spreadsheet exceeds the import limit.".into())
+}
+fn bytes<const N: usize>(b: &[u8], i: usize) -> Result<[u8; N]> {
+    b.get(i..i.checked_add(N).ok_or_else(damaged)?)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(damaged)
+}
+fn word(b: &[u8], i: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(bytes(b, i)?))
+}
+fn dword(b: &[u8], i: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(bytes(b, i)?))
+}
+fn real(b: &[u8], i: usize) -> Result<Value> {
+    let n = f64::from_le_bytes(bytes(b, i)?);
+    if !n.is_finite() {
+        return Err(damaged());
+    }
+    Ok(Value::Number(n))
+}
+struct Import {
+    book: Workbook,
+    cells: usize,
+    text: usize,
+}
+impl Import {
+    fn new(order: DateOrder, source: &'static str) -> Self {
+        let mut book = Workbook::blank(order);
+        book.imported = Some(Imported::Legacy(source));
+        book.warnings.push(format!("{} import includes stored values only. Formatting, formulas and linked data may be missing. Save as a new XLSX file.",source.to_uppercase()));
+        Self {
+            book,
+            cells: 0,
+            text: 0,
+        }
+    }
+    fn sheet(&mut self, name: String, visibility: u32) -> Result<()> {
+        if self.book.sheets.len() >= 256 {
+            return Err(large());
+        }
+        if !Workbook::valid_sheet_name(&name)
+            || self
+                .book
+                .sheets
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(damaged());
+        }
+        use crate::model::SheetState;
+        let mut sheet = Sheet::new(name);
+        sheet.state = match visibility {
+            0 => SheetState::Visible,
+            1 => SheetState::Hidden,
+            2 => SheetState::VeryHidden,
+            _ => return Err(damaged()),
+        };
+        self.book.sheets.push(sheet);
+        Ok(())
+    }
+    fn put(&mut self, r: u32, c: u32, value: Value) -> Result<()> {
+        if r >= MAX_ROWS || c >= MAX_COLS {
+            return Err(large());
+        }
+        if let Value::Number(n) = value {
+            if !n.is_finite() {
+                return Err(damaged());
+            }
+        }
+        if let Value::Text(t) = &value {
+            self.text = self.text.checked_add(t.len()).ok_or_else(large)?;
+            if self.text > self.book.limits.max_string_bytes {
+                return Err(large());
+            }
+        }
+        self.cells += 1;
+        if self.cells > self.book.limits.max_cells {
+            return Err(large());
+        }
+        let sheet = self.book.sheets.last_mut().ok_or_else(damaged)?;
+        sheet.set(CellRef::new(r, c), Cell::value(value));
+        sheet.modified = true;
+        Ok(())
+    }
+    fn finish(self) -> Result<Workbook> {
+        if self.cells == 0 {
+            return Err(SheetError::Unsupported(
+                "No readable cell values were found in this file.".into(),
+            ));
+        }
+        Ok(self.book)
+    }
+}
+pub fn open(b: &[u8], ext: &str, order: DateOrder) -> Option<Result<Workbook>> {
+    match ext {
+        "dbf" => Some(dbf(b, order)),
+        "wks" | "wk1" => Some(lotus(b, order)),
+        "slk" | "sylk" | "dif" => Some(exchange(b, ext == "dif", order)),
+        "xls" | "xlt" | "xlw" if early_biff(b) => Some(biff(b, order)),
+        _ => None,
+    }
+}
+
+// dBASE III/IV and compatible fixed-width records. Ignore deleted rows,
+// never fetch companion memo files, and keep character IDs as strings.
+fn dbf(b: &[u8], order: DateOrder) -> Result<Workbook> {
+    if b.len() < 33 || !matches!(b[0], 0x03 | 0x83 | 0x8b | 0x04 | 0x30 | 0xf5) {
+        return Err(damaged());
+    }
+    if b[15] != 0 {
+        return Err(SheetError::Encrypted);
+    }
+    let rows = dword(b, 4)? as usize;
+    let start = word(b, 8)? as usize;
+    let stride = word(b, 10)? as usize;
+    if start < 33 || start > b.len() || stride == 0 || rows > (b.len() - start) / stride {
+        return Err(damaged());
+    }
+    let enc = Encoding::from_code_page(match b[29] {
+        1 => 437,
+        2 => 850,
+        0x64 => 852,
+        0x65 => 866,
+        0xc9 => 1251,
+        0xc8 => 1250,
+        _ => 1252,
+    })
+    .unwrap_or(Encoding::WINDOWS_1252);
+    let mut import = Import::new(order, "dbf");
+    let mut fields = Vec::new();
+    let mut at = 32;
+    let mut offset = 1;
+    while at < start && b[at] != 0x0d {
+        if at + 32 > start {
+            return Err(damaged());
+        }
+        let field = &b[at..at + 32];
+        let width = field[16] as usize;
+        if width == 0 || offset + width > stride {
+            return Err(damaged());
+        }
+        let name = field[..11].split(|c| *c == 0).next().unwrap_or_default();
+        import.put(0, fields.len() as u32, Value::text(enc.decode(name).text))?;
+        fields.push((offset, width, field[11]));
+        offset += width;
+        at += 32;
+    }
+    if at >= start || fields.is_empty() {
+        return Err(damaged());
+    }
+    if rows >= MAX_ROWS as usize || rows > import.book.limits.max_cells / fields.len() {
+        return Err(large());
+    }
+    let mut r = 1;
+    for row in b[start..].chunks_exact(stride).take(rows) {
+        if row[0] == b'*' {
+            continue;
+        }
+        if row[0] != b' ' {
+            return Err(damaged());
+        }
+        for (c, &(pos, width, kind)) in fields.iter().enumerate() {
+            let raw = &row[pos..pos + width];
+            let text = enc.decode(raw).text;
+            let s = text.trim_end_matches([' ', '\0']);
+            let val = match kind {
+                b'I' if width == 4 => Value::Number(i32::from_le_bytes(bytes(raw, 0)?) as f64),
+                b'B' if width == 8 && b[0] == 0x30 => real(raw, 0)?,
+                _ if s.is_empty() => continue,
+                b'N' | b'F' if s.trim().len() <= 15 => s
+                    .trim()
+                    .parse()
+                    .map(Value::Number)
+                    .unwrap_or_else(|_| Value::text(s)),
+                b'K' | b'N' | b'F' | b'C' => Value::text(s),
+                b'L' if matches!(s, "T" | "t" | "Y" | "y") => Value::Bool(true),
+                b'L' if matches!(s, "F" | "f" | "N" | "n") => Value::Bool(false),
+                b'D' if s.len() == 8 && s.bytes().all(|x| x.is_ascii_digit()) => {
+                    Value::text(format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..]))
+                }
+                _ => continue,
+            };
+            import.put(r, c as u32, val)?;
+        }
+        r += 1;
+    }
+    if fields
+        .iter()
+        .any(|f| !matches!(f.2, b'C' | b'N' | b'L' | b'F' | b'D' | b'I'))
+    {
+        import
+            .book
+            .warnings
+            .push("Memo, binary and unsupported fields may be omitted.".into());
+    }
+    import.finish()
+}
+
+fn record<'a>(data: &mut &'a [u8]) -> Result<(u16, &'a [u8])> {
+    let kind = word(data, 0)?;
+    let size = word(data, 2)? as usize;
+    let body = data.get(4..4 + size).ok_or_else(damaged)?;
+    *data = &data[4 + size..];
+    Ok((kind, body))
+}
+fn lotus(mut data: &[u8], order: DateOrder) -> Result<Workbook> {
+    let (id, header) = record(&mut data)?;
+    if id != 0 || !matches!(word(header, 0)?, 0x0404 | 0x0406) {
+        return Err(SheetError::Unsupported(
+            "Only Lotus 1-2-3 WKS and WK1 worksheets are supported.".into(),
+        ));
+    }
+    let enc = Encoding::from_code_page(437).unwrap_or(Encoding::WINDOWS_1252);
+    let mut import = Import::new(order, if header[0] == 4 { "wks" } else { "wk1" });
+    loop {
+        let (id, b) = record(&mut data)?;
+        if id == 1 {
+            break;
+        }
+        if id == 0x4b {
+            return Err(SheetError::Encrypted);
+        }
+        let val = match id {
+            13 => Value::Number(i16::from_le_bytes(bytes(b, 5)?) as f64),
+            14 | 16 => real(b, 5)?,
+            15 => Value::text(
+                enc.decode(
+                    b.get(6..)
+                        .ok_or_else(damaged)?
+                        .split(|c| *c == 0)
+                        .next()
+                        .unwrap_or_default(),
+                )
+                .text,
+            ),
+            _ => continue,
+        };
+        import.put(word(b, 3)? as u32, word(b, 1)? as u32, val)?;
+    }
+    import.finish()
+}
+fn constant(s: &str) -> Value {
+    match s {
+        "TRUE" => Value::Bool(true),
+        "FALSE" => Value::Bool(false),
+        _ if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 => {
+            Value::text(s[1..s.len() - 1].replace("\"\"", "\""))
+        }
+        _ => s
+            .parse::<f64>()
+            .map(Value::Number)
+            .unwrap_or_else(|_| Value::text(s)),
+    }
+}
+fn exchange(b: &[u8], dif: bool, order: DateOrder) -> Result<Workbook> {
+    if b.len() > 32 << 20 {
+        return Err(large());
+    }
+    let (decoded, _) = doc_encoding::decode_detected(b, Encoding::WINDOWS_1252);
+    let mut lines = decoded
+        .text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim);
+    let mut import = Import::new(order, if dif { "dif" } else { "slk" });
+    if dif {
+        if lines.next() != Some("TABLE") || !lines.any(|l| l == "DATA") {
+            return Err(damaged());
+        }
+        lines.next();
+        lines.next();
+        let (mut r, mut c) = (0, 0);
+        loop {
+            let (kind, num) = lines
+                .next()
+                .and_then(|l| l.split_once(','))
+                .ok_or_else(damaged)?;
+            let content = lines.next().ok_or_else(damaged)?;
+            match (kind, content) {
+                ("-1", "BOT") => {
+                    r += 1;
+                    c = 0;
+                    continue;
+                }
+                ("-1", "EOD") => break,
+                ("0", _) if r > 0 => import.put(
+                    r - 1,
+                    c,
+                    constant(if matches!(content, "TRUE" | "FALSE") {
+                        content
+                    } else {
+                        num
+                    }),
+                )?,
+                ("1", s) if r > 0 => import.put(r - 1, c, constant(s))?,
+                _ => return Err(damaged()),
+            }
+            c += 1;
+        }
+    } else {
+        if !lines.next().is_some_and(|s| s.starts_with("ID;")) {
+            return Err(damaged());
+        }
+        let (mut x, mut y) = (1u32, 1u32);
+        for line in lines {
+            if line == "E" {
+                break;
+            }
+            let Some(row) = line.strip_prefix("C;") else {
+                continue;
+            };
+            // A doubled semicolon represents one literal semicolon.
+            let mut fields = String::new();
+            let mut it = row.chars().peekable();
+            while let Some(ch) = it.next() {
+                match ch {
+                    ';' if it.peek() == Some(&';') => {
+                        it.next();
+                        fields.push(';')
+                    }
+                    ';' => fields.push('\0'),
+                    '\0' => return Err(damaged()),
+                    _ => fields.push(ch),
+                }
+            }
+            let mut value = None;
+            for part in fields.split('\0') {
+                if let Some(n) = part.strip_prefix('X') {
+                    x = n.parse().map_err(|_| damaged())?;
+                }
+                if let Some(n) = part.strip_prefix('Y') {
+                    y = n.parse().map_err(|_| damaged())?;
+                }
+                if let Some(s) = part.strip_prefix('K') {
+                    value = Some(constant(s));
+                }
+            }
+            if let Some(v) = value {
+                import.put(
+                    y.checked_sub(1).ok_or_else(damaged)?,
+                    x.checked_sub(1).ok_or_else(damaged)?,
+                    v,
+                )?;
+            }
+        }
+    }
+    import.finish()
+}
+
+// Excel 2–4 worksheet streams and Excel 5/95 Book streams. BIFF5's
+// BOUNDSHEET names and LABEL values use the workbook's single-byte code page.
+pub fn early_biff(b: &[u8]) -> bool {
+    matches!(word(b, 0), Ok(0x0009 | 0x0209 | 0x0409))
+        || (word(b, 0) == Ok(0x0809) && word(b, 4) == Ok(0x0500))
+}
+pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
+    let mut input = data;
+    let (_, head) = record(&mut input)?;
+    let mut import = Import::new(order, "xls");
+    let mut enc = Encoding::WINDOWS_1252;
+    let mut sheets = vec![];
+    match word(head, 2)? {
+        0x10 => sheets.push((0, "Sheet1".to_string(), 0)),
+        5 => loop {
+            let (id, b) = record(&mut input)?;
+            match id {
+                0x0a => break,
+                0x2f => return Err(SheetError::Encrypted),
+                0x42 => {
+                    enc = Encoding::from_code_page(word(b, 0)? as u32)
+                        .unwrap_or(Encoding::WINDOWS_1252)
+                }
+                0x22 => import.book.date1904 = word(b, 0)? != 0,
+                0x85 if b.get(5) == Some(&0) => {
+                    if sheets.len() >= 256 {
+                        return Err(large());
+                    }
+                    let n = *b.get(6).ok_or_else(damaged)? as usize;
+                    let name = enc.decode(b.get(7..7 + n).ok_or_else(damaged)?).text;
+                    sheets.push((dword(b, 0)? as usize, name, u32::from(b[4])));
+                }
+                _ => {}
+            }
+        },
+        _ => {
+            return Err(SheetError::Unsupported(
+                "This type of early Excel workbook is unsupported.".into(),
+            ))
+        }
+    }
+    import.book.sheets.clear();
+    let mut offsets = std::collections::HashSet::new();
+    let mut budget = data.len();
+    for (offset, name, visibility) in sheets {
+        if !offsets.insert(offset) {
+            return Err(damaged());
+        }
+        import.sheet(name, visibility)?;
+        let mut stream = data.get(offset..).ok_or_else(damaged)?;
+        // Some BIFF5 writers mark worksheet substreams as version 6
+        // but keep the eight-byte BIFF5 BOF and single-byte LABEL records.
+        let short_bof = offset != 0 && stream.starts_with(&[9, 8, 8, 0, 0, 6]);
+        if !early_biff(stream) && !short_bof {
+            return Err(damaged());
+        }
+        let (bof, head) = record(&mut stream)?;
+        if word(head, 2)? != 0x10 {
+            return Err(damaged());
+        }
+        let mut pending = None;
+        loop {
+            let (id, b) = record(&mut stream)?;
+            budget = budget.checked_sub(4 + b.len()).ok_or_else(damaged)?;
+            if id == 0x0a {
+                break;
+            }
+            if id == 0x2f {
+                return Err(SheetError::Encrypted);
+            }
+            if id == 0x42 {
+                enc = Encoding::from_code_page(word(b, 0)? as u32).unwrap_or(enc);
+                continue;
+            }
+            if matches!(id, 0x207 | 7) {
+                if let Some((r, c)) = pending.take() {
+                    let (pos, n) = if id == 7 {
+                        (1, *b.first().ok_or_else(damaged)? as usize)
+                    } else {
+                        (2, word(b, 0)? as usize)
+                    };
+                    import.put(
+                        r,
+                        c,
+                        Value::text(enc.decode(b.get(pos..pos + n).ok_or_else(damaged)?).text),
+                    )?;
+                }
+                continue;
+            }
+            if !matches!(id,2..=6|0x202..=0x206|0x406|0x27e|0xbd) {
+                continue;
+            }
+            let r = word(b, 0)? as u32;
+            let c = word(b, 2)? as u32;
+            let at = if bof == 9 { 7 } else { 6 };
+            let val = match id {
+                2 | 0x202 => Value::Number(word(b, at)? as f64),
+                3 | 0x203 => real(b, at)?,
+                4 | 0x204 => {
+                    let (i, n) = if id == 4 {
+                        (at + 1, *b.get(at).ok_or_else(damaged)? as usize)
+                    } else {
+                        (at + 2, word(b, at)? as usize)
+                    };
+                    Value::text(enc.decode(b.get(i..i + n).ok_or_else(damaged)?).text)
+                }
+                5 | 0x205 => {
+                    let [v, error] = bytes(b, at)?;
+                    if error == 0 {
+                        Value::Bool(v != 0)
+                    } else {
+                        crate::xls::error_value(v)
+                    }
+                }
+                0x27e => Value::Number(crate::xls::rk(dword(b, 6)?)),
+                0xbd => {
+                    if b.len() < 12 || (b.len() - 6) % 6 != 0 {
+                        return Err(damaged());
+                    }
+                    for i in 0..(b.len() - 6) / 6 {
+                        import.put(
+                            r,
+                            c + i as u32,
+                            Value::Number(crate::xls::rk(dword(b, 6 + i * 6)?)),
+                        )?;
+                    }
+                    continue;
+                }
+                _ if word(b, at + 6)? == 0xffff => match b[at] {
+                    0 => {
+                        pending = Some((r, c));
+                        continue;
+                    }
+                    1 => Value::Bool(b[at + 2] != 0),
+                    2 => crate::xls::error_value(b[at + 2]),
+                    _ => continue,
+                },
+                _ => real(b, at)?,
+            };
+            import.put(r, c, val)?;
+        }
+    }
+    import.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Format;
+    fn check(b: Vec<u8>, ext: &str, expected: Value) {
+        let mut book = Workbook::open(b, &format!("old.{ext}"), DateOrder::Dmy).unwrap();
+        assert!(!book.writes_back());
+        assert_eq!(book.save_format(), Format::Xlsx);
+        let xlsx = book.to_bytes(Format::Xlsx).unwrap();
+        let saved = Workbook::open(xlsx, "new.xlsx", DateOrder::Dmy).unwrap();
+        assert_eq!(
+            saved.sheets[0].cell(CellRef::new(0, 0)).unwrap().value,
+            expected
+        );
+    }
+    #[test]
+    fn old_calc_repeated_values_and_limits() {
+        fn package(rows: u32) -> Vec<u8> {
+            let mut pkg = doc_opc::Package::empty();
+            pkg.set("content.xml", format!(r#"<office:document-content xmlns:office="http://openoffice.org/2000/office" xmlns:table="http://openoffice.org/2000/table">
+                <office:body><table:table table:name="Rent">
+                <table:table-row table:number-rows-repeated="{rows}">
+                <table:table-cell table:value-type="float" table:value="234.5" table:number-columns-repeated="3"/>
+                </table:table-row></table:table></office:body></office:document-content>"#).into_bytes());
+            pkg.save().unwrap()
+        }
+        check(package(3), "sxc", Value::Number(234.5));
+        let book = Workbook::open(package(3), "old.sxc", DateOrder::Dmy).unwrap();
+        assert_eq!(
+            book.sheets[0].cell(CellRef::new(2, 2)).unwrap().value,
+            Value::Number(234.5)
+        );
+        assert!(matches!(
+            Workbook::open(package(u32::MAX), "old.sxc", DateOrder::Dmy),
+            Err(SheetError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn binary_excel_values_and_truncation() {
+        use doc_opc::{rel, Package, Rels};
+        fn wide(s: &str) -> Vec<u8> {
+            (s.encode_utf16().count() as u32)
+                .to_le_bytes()
+                .into_iter()
+                .chain(s.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect()
+        }
+        let mut pkg = Package::empty();
+        let mut rels = Rels::empty("");
+        rels.add(&rel::uri(rel::OFFICE_DOCUMENT), "xl/workbook.bin");
+        pkg.set_rels(&rels);
+        let mut rels = Rels::empty("xl/workbook.bin");
+        let id = rels.add(&rel::uri(rel::WORKSHEET), "xl/worksheets/sheet1.bin");
+        pkg.set_rels(&rels);
+        let fields = [[0; 8].to_vec(), wide(&id), wide("Report")].concat();
+        let mut book = vec![0x83, 1, 0, 0x9c, 1, fields.len() as u8];
+        book.extend(fields);
+        book.extend([0x84, 1, 0]);
+        pkg.set("xl/workbook.bin", book);
+        let mut sheet = vec![0x81, 1, 0, 0x91, 1, 0, 0, 4, 0, 0, 0, 0, 5, 16];
+        sheet.extend([0; 8]);
+        sheet.extend(42.5f64.to_le_bytes());
+        sheet.extend([0x0f, 5, 0, 0, 0, 0, 1, 0x92, 1, 0, 0x82, 1, 0]);
+        pkg.set("xl/worksheets/sheet1.bin", sheet.clone());
+        let file = pkg.save().unwrap();
+        let book = Workbook::open(file.clone(), "new.xlsb", DateOrder::Dmy).unwrap();
+        assert_eq!(
+            book.sheets[0].cell(CellRef::new(0, 1)).unwrap().value,
+            Value::Bool(true)
+        );
+        check(file, "xlsb", Value::Number(42.5));
+        sheet.truncate(23);
+        pkg.set("xl/worksheets/sheet1.bin", sheet);
+        assert!(Workbook::open(pkg.save().unwrap(), "bad.xlsb", DateOrder::Dmy).is_err());
+    }
+
+    fn rec(id: u16, b: &[u8]) -> Vec<u8> {
+        [
+            id.to_le_bytes().as_slice(),
+            &(b.len() as u16).to_le_bytes(),
+            b,
+        ]
+        .concat()
+    }
+    #[test]
+    fn old_excel() {
+        for id in [9, 0x209, 0x409, 0x809] {
+            let two = id == 9;
+            let label = if two {
+                vec![0, 0, 0, 0, 0, 0, 0, 4]
+            } else {
+                vec![0, 0, 0, 0, 0, 0, 4, 0]
+            };
+            let b = [
+                rec(id, &[0, 5, 16, 0, 0, 0, 0, 0]),
+                rec(
+                    if two { 4 } else { 0x204 },
+                    &[label, b"Caf\xe9".to_vec()].concat(),
+                ),
+                rec(10, &[]),
+            ]
+            .concat();
+            check(b.clone(), "xls", Value::text("Café"));
+            if id == 0x809 {
+                let mut wb = [
+                    rec(id, &[0, 5, 5, 0, 0, 0, 0, 0]),
+                    rec(0x85, &[32, 0, 0, 0, 0, 0, 5, b'S', b'a', b'l', b'e', b's']),
+                    rec(10, &[]),
+                    b,
+                ]
+                .concat();
+                check(doc_cfb::build(&[("Book", &wb)]), "xls", Value::text("Café"));
+                wb[37] = 6;
+                check(doc_cfb::build(&[("Book", &wb)]), "xls", Value::text("Café"));
+            }
+        }
+    }
+    #[test]
+    fn old_formats() {
+        check(
+            b"ID;PExcel\r\nC;X1;Y1;K\"A;;B\"\r\nE\r\n".to_vec(),
+            "slk",
+            Value::text("A;B"),
+        );
+        check(
+            b"TABLE\n0,1\n\"sample\"\nDATA\n0,0\n\"\"\n-1,0\nBOT\n0,12\nV\n-1,0\nEOD\n".to_vec(),
+            "dif",
+            Value::Number(12.),
+        );
+        check(
+            [
+                rec(0, &[6, 4]),
+                rec(13, &[0, 0, 0, 0, 0, 42, 0]),
+                rec(1, &[]),
+            ]
+            .concat(),
+            "wk1",
+            Value::Number(42.),
+        );
+        let mut d = vec![0; 65];
+        d[0] = 3;
+        d[4] = 2;
+        d[8] = 65;
+        d[10] = 5;
+        d[32..36].copy_from_slice(b"Code");
+        d[43] = b'C';
+        d[48] = 4;
+        d[64] = 13;
+        d.extend(b"*1234 0035");
+        let book = Workbook::open(d.clone(), "x.dbf", DateOrder::Dmy).unwrap();
+        assert_eq!(
+            book.sheets[0].cell(CellRef::new(1, 0)).unwrap().value,
+            Value::text("0035")
+        );
+        check(d, "dbf", Value::text("Code"));
+    }
+    #[test]
+    fn fails_closed() {
+        for ext in ["xls", "wks", "dbf", "slk", "dif"] {
+            assert!(
+                Workbook::open(vec![9, 0, 255, 255, 0], &format!("x.{ext}"), DateOrder::Dmy)
+                    .is_err()
+            );
+        }
+        let b = [rec(0x809, &[0, 5, 5, 0]), rec(0x2f, &[0, 0])].concat();
+        assert!(matches!(
+            biff(&b, DateOrder::Dmy),
+            Err(SheetError::Encrypted)
+        ));
+    }
+}

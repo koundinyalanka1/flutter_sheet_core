@@ -79,6 +79,12 @@ impl Workbook {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        if matches!(ext.as_str(), "sxc" | "xlsb") {
+            return crate::vintage::package(bytes, &ext, date_order);
+        }
+        if let Some(result) = crate::vintage::open(&bytes, &ext, date_order) {
+            return result;
+        }
         // A flat OpenDocument spreadsheet is XML whatever its name: it is
         // read as the package it stands for, and saved as one.
         if let Some(mimetype) = doc_odf::flat_mimetype(&bytes) {

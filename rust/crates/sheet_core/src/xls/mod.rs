@@ -174,7 +174,7 @@ fn read_str(b: &[u8], at: usize, short: bool) -> (String, usize) {
     (s, i + runs * 4 + ext)
 }
 
-fn rk(v: u32) -> f64 {
+pub(crate) fn rk(v: u32) -> f64 {
     let n = if v & 0x02 != 0 {
         ((v as i32) >> 2) as f64
     } else {
@@ -187,7 +187,7 @@ fn rk(v: u32) -> f64 {
     }
 }
 
-fn error_value(code: u8) -> Value {
+pub(crate) fn error_value(code: u8) -> Value {
     Value::Error(match code {
         0x00 => CellError::Null,
         0x07 => CellError::Div0,
@@ -238,10 +238,13 @@ pub fn read(bytes: Vec<u8>, date_order: DateOrder) -> Result<Workbook, SheetErro
     let stream = match cfb.stream("Workbook") {
         Ok(s) => s,
         Err(_) if cfb.exists("Book") => {
-            return Err(SheetError::Unsupported("This is an Excel 95 workbook, which DocHelper cannot open yet.".into()));
+            cfb.stream("Book").map_err(|e| corrupt(&e.to_string()))?
         }
         Err(_) => return Err(corrupt("This file has no workbook in it.")),
     };
+    if crate::vintage::early_biff(&stream) {
+        return crate::vintage::biff(&stream, date_order);
+    }
     // The workbook globals.
     let recs = records(&stream, 0);
     let first = recs.first().ok_or_else(|| corrupt("empty workbook stream"))?;

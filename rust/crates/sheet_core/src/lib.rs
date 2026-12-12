@@ -22,6 +22,7 @@ pub mod xlsx;
 pub mod xml2003;
 
 mod io;
+mod vintage;
 mod fasthash;
 
 pub use error::SheetError;

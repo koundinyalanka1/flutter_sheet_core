@@ -428,6 +428,8 @@ impl Format {
 pub enum Imported {
     /// Excel 97-2003 and WPS Spreadsheets (`.xls`, `.et`).
     Xls,
+    /// Values imported from interchange and database formats.
+    Legacy(&'static str),
     /// A flat OpenDocument spreadsheet (`.fods`, one XML file).
     Fods,
     /// An HTML or MHTML table exported as a spreadsheet (often `.xls`).
@@ -440,6 +442,7 @@ impl Imported {
     pub fn name(self) -> &'static str {
         match self {
             Imported::Xls => "xls",
+            Imported::Legacy(name) => name,
             Imported::Fods => "fods",
             Imported::Html => "html",
             Imported::Xml2003 => "xml",
@@ -449,7 +452,7 @@ impl Imported {
     /// The format such a workbook is saved as.
     pub fn save_format(self) -> Format {
         match self {
-            Imported::Xls | Imported::Html | Imported::Xml2003 => Format::Xlsx,
+            Imported::Legacy(_) | Imported::Xls | Imported::Html | Imported::Xml2003 => Format::Xlsx,
             Imported::Fods => Format::Ods,
         }
     }
