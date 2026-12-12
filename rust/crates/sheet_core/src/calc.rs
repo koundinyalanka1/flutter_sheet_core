@@ -76,7 +76,7 @@ impl DepIndex {
                 dynamic = true;
             }
         }
-        if dynamic {
+        if dynamic || (expr.spills() && wb.sheets[sheet].value(cell) == Value::Error(CellError::Spill)) {
             self.always.insert(key);
         }
         let mut areas = Vec::new();
@@ -237,6 +237,23 @@ impl Workbook {
     /// values changed as a result.
     pub fn recalc_from(&mut self, changed: &[Key]) -> Vec<Key> {
         let deadline = Instant::now() + self.calc.budget;
+        let (mut out, mut expanded) = self.recalc_pass(changed, deadline);
+        let mut cycles = self.calc.circular.clone();
+        // The dependency graph knew the previous rectangle. Include
+        // consumers of cells newly occupied by an expanding result too.
+        while !expanded.is_empty() && Instant::now() < deadline {
+            let (more, added) = self.recalc_pass(&expanded, deadline);
+            out.extend(more);
+            cycles.extend_from_slice(&self.calc.circular);
+            expanded = added;
+        }
+        cycles.sort_unstable();
+        cycles.dedup();
+        self.calc.circular = cycles;
+        out
+    }
+
+    fn recalc_pass(&mut self, changed: &[Key], deadline: Instant) -> (Vec<Key>, Vec<Key>) {
         self.ensure_index();
         let index = self.calc.index.take().unwrap_or_default();
         let mut dirty: HashSet<Key> = HashSet::default();
@@ -334,7 +351,7 @@ impl Workbook {
             }
             calc.compute(*k);
         }
-        let Calc { changed: out, mut circular, pending, .. } = calc;
+        let Calc { changed: out, expanded, mut circular, pending, .. } = calc;
         circular.sort_unstable();
         circular.dedup();
         self.calc.circular = circular;
@@ -348,7 +365,7 @@ impl Workbook {
                 }
             }
         }
-        out
+        (out, expanded)
     }
 
     /// Recalculate every formula in the workbook.
@@ -422,6 +439,8 @@ struct Calc<'w> {
     lines: HashMap<(usize, Range, bool), Arc<[Value]>>,
     line_values: usize,
     changed: Vec<Key>,
+    expanded: Vec<Key>,
+    spill_capacity: Option<usize>,
     circular: Vec<Key>,
 }
 
@@ -437,6 +456,8 @@ impl<'w> Calc<'w> {
             lines: HashMap::default(),
             line_values: 0,
             changed: Vec::new(),
+            expanded: Vec::new(),
+            spill_capacity: None,
             circular: Vec::new(),
         }
     }
@@ -466,6 +487,66 @@ impl<'w> Calc<'w> {
         }
     }
 
+    /// Resize atomically. Never replace existing content, another spill,
+    /// a table or a merged cell. A blocked result retries after an edit.
+    fn spill(&mut self, key: Key, old: Option<Range>, arr: crate::formula::eval::Array) {
+        let capacity = self.spill_capacity.get_or_insert_with(|| {
+            let used: usize = self.wb.sheets.iter().map(|s| s.cell_count()).sum();
+            self.wb.limits.max_cells.saturating_sub(used)
+        });
+        let sheet = &self.wb.sheets[key.0];
+        let anchor = key.1;
+        let retry = sheet.value(anchor) == Value::Error(CellError::Spill);
+        let mut added = 0;
+        let target = anchor.offset(arr.rows as i64 - 1, arr.cols as i64 - 1)
+            .map(|end| Range::new(anchor, end))
+            .filter(|r| r.cell_count() <= 100_000)
+            .filter(|r| {
+                added = (r.cell_count() as usize).saturating_sub(sheet.cells_in(*r).count());
+                added <= *capacity
+            })
+            .filter(|r| !sheet.merges.iter().any(|m| m.intersects(*r)))
+            .filter(|r| !sheet.xlsx.as_ref().is_some_and(|p| p.tables.iter().any(|(_, t)| t.intersects(*r))))
+            .filter(|r| !sheet.cells_in(*r).any(|(at, c)| at != anchor &&
+                (c.formula.is_some() || (c.array_member() != Some(anchor) &&
+                    (!c.value.is_empty() || c.array_member().is_some())))));
+        if target.is_some() {
+            *capacity -= added;
+        }
+        let range = target.unwrap_or_else(|| Range::cell(anchor));
+        if let Some(previous) = old.filter(|o| *o != range) {
+            for at in previous.iter().filter(|at| !range.contains(*at)) {
+                self.wb.sheets[key.0].release_spill_cell(anchor, at);
+                self.changed.push((key.0, at));
+            }
+            self.lines.clear();
+            self.line_values = 0;
+        }
+        if let Some(f) = self.wb.sheets[key.0].cell_mut(anchor).and_then(|c| c.formula.as_mut()) {
+            f.array = Some(range);
+        }
+        if target.is_none() {
+            if let Some(index) = &mut self.wb.calc.index {
+                index.always.insert(key);
+            }
+            self.store(key, Value::Error(CellError::Spill));
+            return;
+        }
+        for (at, value) in range.iter().zip(arr.data) {
+            self.store((key.0, at), if value.is_empty() { Value::Number(0.) } else { value });
+            if at == anchor { continue; }
+            if let Some(cell) = self.wb.sheets[key.0].cell_mut(at) {
+                cell.extra.get_or_insert_with(Default::default).array_member = Some(anchor);
+            }
+            if !old.is_some_and(|r| r.contains(at)) {
+                self.expanded.push((key.0, at));
+            }
+        }
+        if retry {
+            self.wb.index_formula(key.0, anchor);
+        }
+    }
+
     /// Compute one formula cell (if it is still pending).
     fn compute(&mut self, key: Key) {
         if !self.pending.contains(&key) {
@@ -489,12 +570,13 @@ impl<'w> Calc<'w> {
             self.requested = None;
             self.blocked_read = false;
             let rng = self.wb.calc.rng;
+            let spill = expr.spills();
             let (result, unsupported) = match array {
-                None => {
+                None if !spill => {
                     let (value, unsupported, _) = evaluate(self, key.0, key.1, &expr);
                     (Eval::Value(value), unsupported)
                 }
-                Some(_) => {
+                _ => {
                     let mut ev = Evaluator::new(self, key.0, key.1);
                     ev.array = true;
                     let result = ev.eval(&expr);
@@ -525,6 +607,7 @@ impl<'w> Calc<'w> {
                 continue;
             } else if !unsupported {
                 match (array, result) {
+                    (_, Eval::Array(arr)) if spill => self.spill(key, array, arr),
                     (Some(range), Eval::Array(arr)) => {
                         for cell in range.iter().take(1_000_000) {
                             let r = (cell.row - range.start.row) as usize;

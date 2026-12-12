@@ -1,5 +1,6 @@
 //! The worksheet function library.
 
+mod arrays;
 mod criteria;
 mod date;
 mod finance;
@@ -19,6 +20,12 @@ use crate::value::{CellError, Value};
 
 /// Call a worksheet function. None when the function is unknown.
 pub fn call(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval> {
+    if name == "LET" {
+        return Some(ev.let_value(args));
+    }
+    if let Some(result) = arrays::call(ev, name, args) {
+        return Some(result);
+    }
     if let Some(result) = logic::call(ev, name, args) {
         return Some(result);
     }
@@ -54,6 +61,7 @@ pub fn names() -> &'static [&'static str] {
 }
 
 pub(crate) const KNOWN: &[&str] = &[
+    "LET", "FILTER", "SORTBY", "VSTACK", "HSTACK", "SORT", "UNIQUE", "SEQUENCE", "TAKE", "DROP", "CHOOSECOLS", "CHOOSEROWS", "TOCOL", "TOROW",
     // logic
     "IF", "IFS", "IFERROR", "IFNA", "AND", "OR", "XOR", "NOT", "TRUE", "FALSE", "SWITCH",
     // math

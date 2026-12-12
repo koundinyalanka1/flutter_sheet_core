@@ -6,7 +6,7 @@
 //! The format cannot be written back, so such a workbook is saved as an
 //! Excel workbook (`.xlsx`); the app says so.
 
-mod formula;
+pub(crate) mod formula;
 mod ftab;
 
 use std::collections::HashMap;

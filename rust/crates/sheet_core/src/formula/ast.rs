@@ -147,6 +147,19 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Only functions whose normal result is a dynamic range may grow
+    /// into adjacent cells. Scalar consumers such as SUM keep one cell.
+    pub(crate) fn spills(&self) -> bool {
+        let Expr::Call(name, args) = self else { return false };
+        match name.as_str() {
+            "SORTBY" | "VSTACK" | "HSTACK" | "SEQUENCE" | "SORT" | "UNIQUE" | "FILTER" | "TAKE" | "DROP"
+            | "CHOOSECOLS" | "CHOOSEROWS" | "TOCOL" | "TOROW" => true,
+            "LET" => args.last().is_some_and(|last| last.spills() ||
+                matches!(last, Expr::Name(_)) && args.iter().any(Expr::spills)),
+            _ => false,
+        }
+    }
+
     /// Every reference in the expression, depth first.
     pub fn references(&self) -> Vec<&Reference> {
         let mut out = Vec::new();

@@ -118,6 +118,7 @@ pub fn read_with_limits(bytes: Vec<u8>, date_order: DateOrder, limits: crate::mo
     }
 
     // Sheets.
+    let mut charts_left = 48usize;
     let sheets_el = wb_root.elements().find(|e| e.local() == "sheets");
     let mut cell_total = 0usize;
     for (index, s) in sheets_el.into_iter().flat_map(|e| e.elements().filter(|e| e.local() == "sheet")).enumerate() {
@@ -167,8 +168,11 @@ pub fn read_with_limits(bytes: Vec<u8>, date_order: DateOrder, limits: crate::mo
                     }
                 }
             }
-        } else if chart {
-            wb.warnings.push(format!("'{}' is a chart sheet; it is kept but not shown.", sheet.name));
+        }
+        sheet.charts = doc_opc::chart::on_sheet(&pkg.opc, &path, charts_left.min(12));
+        charts_left -= sheet.charts.len();
+        if chart && sheet.charts.is_empty() {
+            wb.warnings.push(format!("The chart on '{}' is preserved but has no supported preview.", sheet.name));
         }
         sheet.xlsx = Some(Box::new(part));
         wb.sheets.push(sheet);

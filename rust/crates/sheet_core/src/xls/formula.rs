@@ -37,8 +37,8 @@ fn quote_sheet(name: &str) -> String {
 
 /// A reference with its relative flags (from a 16-bit column field).
 fn cell(row: i64, col_field: u16, base: Option<CellRef>) -> Option<String> {
-    let row_rel = col_field & 0x4000 != 0;
-    let col_rel = col_field & 0x8000 != 0;
+    let row_rel = col_field & 0x8000 != 0;
+    let col_rel = col_field & 0x4000 != 0;
     let (r, c) = match base {
         // Shared formulas: relative parts are offsets from the cell.
         Some(b) => {
@@ -75,6 +75,22 @@ pub fn error_text(code: u8) -> &'static str {
 /// cell for relative (shared) references. None when the formula uses
 /// something not handled here.
 pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Option<String> {
+    decode(rgce, base, shared, names, None)
+}
+
+/// BIFF5 uses single-byte strings and packs relative flags into the row.
+/// Keep local worksheet expressions only. Shared formulas, names and
+/// external references have different token layouts and need their cache.
+pub(crate) fn biff5(record: &[u8], enc: doc_encoding::Encoding) -> Option<String> {
+    let size = u16_at(record, 20)? as usize;
+    if !(1..=2048).contains(&size) {
+        return None;
+    }
+    let names = Names { sheets: &[], xti: &[], defined: &[], external: &|_, _| None };
+    decode(record.get(22..22 + size)?, CellRef::new(0, 0), false, &names, Some(enc))
+}
+
+fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Option<doc_encoding::Encoding>) -> Option<String> {
     let mut stack: Vec<String> = Vec::new();
     let mut i = 0;
     let b = rgce;
@@ -83,6 +99,30 @@ pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Opt
         let t = b[i];
         i += 1;
         let ptg = if t & 0x60 != 0 { (t & 0x1F) | 0x20 } else { t };
+        if let Some(enc) = legacy {
+            if t >= 0x80 || !matches!(ptg, 0x03..=0x0e | 0x12..=0x17 | 0x19 | 0x1c..=0x1f | 0x21 | 0x22 | 0x24 | 0x25) {
+                return None;
+            }
+            if ptg == 0x17 {
+                let count = *b.get(i)? as usize;
+                let text = enc.decode(b.get(i + 1..i + 1 + count)?).text;
+                stack.push(format!("\"{}\"", text.replace('"', "\"\"")));
+                i += 1 + count;
+                continue;
+            }
+            if matches!(ptg, 0x24 | 0x25) {
+                let count = if ptg == 0x24 { 1 } else { 2 };
+                let mut parts = Vec::with_capacity(count);
+                for n in 0..count {
+                    let row = u16_at(b, i + 2 * n)?;
+                    let col = *b.get(i + 2 * count + n)? as u16;
+                    parts.push(cell((row & 0x3fff) as i64, col | (row & 0xc000), None)?);
+                }
+                stack.push(parts.join(":"));
+                i += 3 * count;
+                continue;
+            }
+        }
         match ptg {
             0x01 | 0x02 => return None,
             0x03..=0x11 => {
@@ -105,7 +145,11 @@ pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Opt
                     0x10 => ",",
                     _ => ":",
                 };
-                stack.push(format!("{lhs}{op}{rhs}"));
+                if legacy.is_some() {
+                    stack.push(format!("({lhs}{op}{rhs})"));
+                } else {
+                    stack.push(format!("{lhs}{op}{rhs}"));
+                }
             }
             0x12 => {
                 let v = stack.pop()?;
@@ -188,10 +232,15 @@ pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Opt
                     (n as usize, tab)
                 } else {
                     let argc = (*b.get(i)? & 0x7F) as usize;
-                    let tab = u16_at(b, i + 1)? & 0x7FFF;
+                    let raw = u16_at(b, i + 1)?;
+                    if legacy.is_some() && raw & 0x8000 != 0 { return None; }
+                    let tab = raw & 0x7FFF;
                     i += 3;
                     (argc, tab)
                 };
+                if legacy.is_some() && !crate::formula::functions::is_known(super::ftab::function(tab)?.0) {
+                    return None;
+                }
                 if stack.len() < argc {
                     return None;
                 }
@@ -281,7 +330,7 @@ pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Opt
             _ => return None,
         }
     }
-    if stack.len() == 1 {
+    if stack.len() == 1 && i == b.len() {
         stack.pop()
     } else {
         None
@@ -302,6 +351,8 @@ mod tests {
         let ext = |_: u16, _: u16| None;
         let n = Names { sheets: &sheets, xti: &xti, defined: &defined, external: &ext };
         let at = CellRef { row: 4, col: 3 };
+        assert_eq!(decompile(&[0x24, 1, 0, 0, 0x40], at, false, &n).as_deref(), Some("A$2"));
+        assert_eq!(decompile(&[0x24, 1, 0, 0, 0x80], at, false, &n).as_deref(), Some("$A2"));
         // =SUM(B2:C3)*Rate
         let mut t = vec![0x25];
         t.extend_from_slice(&[1, 0, 2, 0, 1, 0xC0, 2, 0xC0]);

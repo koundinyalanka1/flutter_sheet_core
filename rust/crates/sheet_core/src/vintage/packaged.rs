@@ -198,6 +198,30 @@ fn wide(b: &[u8], at: usize) -> Result<(String, usize)> {
     Ok((text, end))
 }
 
+// BIFF12 cell XF records reference built-in or custom number formats.
+// Style XFs have the same record type but belong to a different collection.
+fn binary_styles(mut stream: &[u8], book: &mut Workbook) -> Result<Vec<u32>> {
+    let mut formats = std::collections::HashMap::new();
+    let mut xfs = Vec::new();
+    let mut cells = false;
+    while !stream.is_empty() {
+        let (kind, b) = next(&mut stream)?;
+        match kind {
+            0x269 => cells = true,
+            0x26a => cells = false,
+            0x2c if formats.len() < 4096 => {
+                let format = wide(b, 2)?.0;
+                if format.len() <= 1024 {
+                    formats.insert(word(b, 0)?, format);
+                }
+            }
+            0x2f if cells && xfs.len() < 65536 => xfs.push(word(b, 2)?),
+            _ => {}
+        }
+    }
+    Ok(number_styles(book, &xfs, &formats))
+}
+
 fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
     let main = pkg.main_part()?;
     let rels = pkg.rels(&main)?;
@@ -221,6 +245,11 @@ fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
             }
         }
     }
+    let mut style_part = rels.first_part(rel::STYLES);
+    let mut styles = Vec::new();
+    let mut column_budget = 65536usize;
+    import.book.warnings.clear();
+    import.book.warnings.push("XLSB imports stored results, number formats and row and column sizes. Formulas, charts and macros are omitted. Save a new XLSX copy.".into());
     let book = pkg.read(&main)?;
     let mut stream = book.as_slice();
     if next(&mut stream)?.0 != 0x83 {
@@ -244,7 +273,16 @@ fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
                     return Err(damaged());
                 }
                 import.sheet(name, dword(b, 0)?)?;
-                worksheet(&pkg.read(&part)?, &strings, import)?;
+                if let Some(path) = style_part.take() {
+                    styles = binary_styles(&pkg.read(&path)?, &mut import.book)?;
+                }
+                worksheet(
+                    &pkg.read(&part)?,
+                    &strings,
+                    import,
+                    &styles,
+                    &mut column_budget,
+                )?;
             }
             _ => {}
         }
@@ -252,7 +290,13 @@ fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
     Ok(())
 }
 
-fn worksheet(mut stream: &[u8], strings: &[Value], import: &mut Import) -> Result<()> {
+fn worksheet(
+    mut stream: &[u8],
+    strings: &[Value],
+    import: &mut Import,
+    styles: &[u32],
+    column_budget: &mut usize,
+) -> Result<()> {
     if next(&mut stream)?.0 != 0x81 {
         return Err(damaged());
     }
@@ -270,8 +314,41 @@ fn worksheet(mut stream: &[u8], strings: &[Value], import: &mut Import) -> Resul
                 complete = true;
             }
             0x82 | 0x91 | 0x92 => return Err(damaged()),
+            0x3c if !in_data && b.len() >= 18 => {
+                let first = dword(b, 0)?;
+                let last = dword(b, 4)?;
+                if first > last || last >= MAX_COLS {
+                    return Err(damaged());
+                }
+                *column_budget = column_budget
+                    .checked_sub((last - first + 1) as usize)
+                    .ok_or_else(large)?;
+                let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
+                for col in first..=last {
+                    let info = sheet.cols.entry(col).or_default();
+                    info.width = Some((dword(b, 8)? as f64 / 256.).min(255.));
+                    info.hidden = word(b, 16)? & 1 != 0;
+                    info.custom_width = true;
+                }
+            }
             0 if in_data => {
-                row = Some(dword(b, 0)?);
+                let index = dword(b, 0)?;
+                if index >= MAX_ROWS {
+                    return Err(damaged());
+                }
+                if b.len() >= 12 && b[11] & 0x30 != 0 {
+                    let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
+                    if sheet.rows.len() >= 100_000 {
+                        return Err(large());
+                    }
+                    let info = sheet.rows.entry(index).or_default();
+                    info.hidden = b[11] & 0x10 != 0;
+                    if b[11] & 0x20 != 0 {
+                        info.height = Some((word(b, 8)? as f64 / 20.).min(409.));
+                        info.custom_height = true;
+                    }
+                }
+                row = Some(index);
                 column = 0;
             }
             1..=18 if in_data => {
@@ -302,6 +379,13 @@ fn worksheet(mut stream: &[u8], strings: &[Value], import: &mut Import) -> Resul
                     _ => continue,
                 };
                 import.put(r, c, value)?;
+                let style = (dword(b, at - 4)? & 0xffffff) as usize;
+                if let Some(&id) = styles.get(style) {
+                    let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
+                    if let Some(cell) = sheet.cell_mut(CellRef::new(r, c)) {
+                        cell.style = id;
+                    }
+                }
             }
             _ => {}
         }

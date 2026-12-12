@@ -159,6 +159,11 @@ impl Cell {
         self.value.is_empty() && self.formula.is_none() && self.style == 0 && self.extra.is_none()
     }
 
+    pub(crate) fn spill_range(&self) -> Option<Range> {
+        let f = self.formula.as_ref()?;
+        f.expr.as_ref()?.spills().then_some(f.array).flatten()
+    }
+
     pub fn array_member(&self) -> Option<CellRef> {
         self.extra.as_ref().and_then(|e| e.array_member)
     }
@@ -219,6 +224,7 @@ pub struct RowInfo {
 /// A worksheet.
 #[derive(Clone, Debug, Default)]
 pub struct Sheet {
+    pub charts: Vec<doc_opc::chart::Chart>,
     pub name: String,
     pub state: SheetState,
     /// Cells by row, then column (both 0-based).
@@ -286,6 +292,23 @@ impl Sheet {
             self.cells.remove(&at.row);
         }
         old
+    }
+
+    /// Drop only the generated result. Retain any original style or note.
+    pub(crate) fn release_spill_cell(&mut self, anchor: CellRef, at: CellRef) {
+        if let Some(cell) = self.cell_mut(at) {
+            if cell.array_member() == Some(anchor) && cell.formula.is_none() {
+                cell.value = Value::Empty;
+                if let Some(extra) = &mut cell.extra {
+                    extra.array_member = None;
+                }
+                cell.clear_source();
+                if cell.is_blank() {
+                    self.remove(at);
+                }
+                self.invalidate_used();
+            }
+        }
     }
 
     /// The cells in a range, row by row.
@@ -545,6 +568,43 @@ impl Workbook {
             date_order: self.date_order,
             date1904: self.date1904,
         }
+    }
+
+    /// Use the current values of a single local row or column. Leave
+    /// external, named or multi-area sources on their saved chart cache.
+    fn chart_cells(&self, formula: Option<&str>, truncated: &mut bool) -> Option<Vec<Value>> {
+        let (name, addr) = formula?.rsplit_once('!')?;
+        let name = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).unwrap_or(name).replace("''", "'");
+        let sheet = &self.sheets[self.sheet_index(&name)?];
+        let range = Range::parse(addr)?;
+        let rows = range.end.row - range.start.row;
+        let cols = range.end.col - range.start.col;
+        if rows > 0 && cols > 0 { return None; }
+        let count = (rows + cols + 1) as usize;
+        *truncated |= count > doc_opc::chart::POINTS;
+        Some((0..count.min(doc_opc::chart::POINTS)).map(|i| {
+            sheet.value(CellRef::new(range.start.row + rows.min(i as u32), range.start.col + cols.min(i as u32)))
+        }).collect())
+    }
+
+    pub fn chart_views(&self, sheet: &Sheet) -> Vec<doc_opc::chart::Chart> {
+        let mut views = sheet.charts.clone();
+        for c in &mut views {
+            if let Some(labels) = self.chart_cells(c.categories.as_deref(), &mut c.truncated) {
+                c.labels = labels.iter().map(|v| v.to_text().unwrap_or_default().chars().take(96).collect()).collect();
+            }
+            for ser in &mut c.series {
+                for (reference, values) in [(&ser.reference, &mut ser.values), (&ser.x_reference, &mut ser.x)] {
+                    if let Some(cells) = self.chart_cells(reference.as_deref(), &mut c.truncated) {
+                        *values = cells.into_iter().map(|v| match v {
+                            Value::Number(n) if n.is_finite() => Some(n),
+                            _ => None,
+                        }).collect();
+                    }
+                }
+            }
+        }
+        views
     }
 
     pub fn sheet_index(&self, name: &str) -> Option<usize> {

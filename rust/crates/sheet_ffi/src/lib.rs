@@ -271,7 +271,14 @@ pub extern "C" fn sheet_layout_json(handle: i64, sheet: i64) -> *mut c_char {
                 .filter(|(_, i)| i.height.is_some() || i.hidden)
                 .map(|(r, i)| json!([r, i.height.unwrap_or(sh.default_row_height), i.hidden]))
                 .collect();
-            to_json(&json!({"cols": cols, "rows": rows, "merges": sh.merges.iter().map(|m| range_json(*m)).collect::<Vec<_>>()}))
+            let charts = wb.chart_views(sh).iter().map(|c| json!({
+                "kind": c.kind, "title": c.title, "labels": c.labels, "grouping": c.grouping,
+                "truncated": c.truncated,
+                "series": c.series.iter().map(|s| json!({
+                    "name": s.name, "color": s.color, "values": s.values, "x": s.x,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>();
+            to_json(&json!({"charts": charts, "cols": cols, "rows": rows, "merges": sh.merges.iter().map(|m| range_json(*m)).collect::<Vec<_>>()}))
         })
     })
 }

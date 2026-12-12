@@ -171,6 +171,9 @@ pub struct Evaluator<'g> {
     pub sheet: usize,
     pub cell: CellRef,
     depth: usize,
+    locals: Vec<(String, Eval)>,
+    // Limit generated arrays across the whole expression, including nested LETs.
+    pub(crate) array_budget: usize,
     /// Set when the formula used something this engine cannot compute (an
     /// unknown function, a table reference), so the caller can keep the
     /// value the file was saved with instead.
@@ -186,6 +189,10 @@ pub struct Evaluator<'g> {
     pub agg: u32,
 }
 
+fn local_name(name: &str) -> &str {
+    if name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("_xlpm.")) { &name[6..] } else { name }
+}
+
 impl<'g> Evaluator<'g> {
     pub fn new(grid: &'g mut dyn Grid, sheet: usize, cell: CellRef) -> Self {
         Evaluator {
@@ -193,6 +200,8 @@ impl<'g> Evaluator<'g> {
             sheet,
             cell,
             depth: 0,
+            locals: Vec::new(),
+            array_budget: 1_000_000,
             unsupported: false,
             volatile: false,
             array: false,
@@ -230,6 +239,27 @@ impl<'g> Evaluator<'g> {
         result
     }
 
+    pub(crate) fn let_value(&mut self, args: &[Expr]) -> Eval {
+        if args.len() < 3 || args.len() > 253 || args.len() % 2 == 0 {
+            return Eval::error(CellError::Value);
+        }
+        let base = self.locals.len();
+        let result = (|| {
+            for pair in args[..args.len() - 1].chunks_exact(2) {
+                let Expr::Name(name) = &pair[0] else { return Eval::error(CellError::Value) };
+                let name = local_name(name);
+                if name.is_empty() || self.locals[base..].iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                    return Eval::error(CellError::Value);
+                }
+                let value = self.eval(&pair[1]);
+                self.locals.push((name.to_owned(), value));
+            }
+            self.eval(&args[args.len() - 1])
+        })();
+        self.locals.truncate(base);
+        result
+    }
+
     fn eval_inner(&mut self, expr: &Expr) -> Eval {
         match expr {
             Expr::Number(n) => Eval::number(*n),
@@ -239,10 +269,21 @@ impl<'g> Evaluator<'g> {
             Expr::Missing => Eval::Value(Value::Empty),
             Expr::Paren(e) => self.eval(e),
             Expr::Ref(r) => self.reference(r),
-            Expr::Name(name) => match self.grid.defined_name(name, self.sheet) {
-                Some(e) => self.eval(&e),
-                None => Eval::error(CellError::Name),
-            },
+            Expr::Name(name) => {
+                if let Some((_, value)) = self.locals.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(local_name(name))) {
+                    if let Eval::Array(a) = value {
+                        let Some(left) = self.array_budget.checked_sub(a.data.len()) else {
+                            return Eval::error(CellError::Num);
+                        };
+                        self.array_budget = left;
+                    }
+                    return value.clone();
+                }
+                match self.grid.defined_name(name, self.sheet) {
+                    Some(e) => self.eval(&e),
+                    None => Eval::error(CellError::Name),
+                }
+            }
             Expr::Structured(_) => {
                 self.unsupported = true;
                 Eval::error(CellError::Ref)

@@ -608,3 +608,55 @@ fn legacy_csv_refuses_lossy_save_and_permits_xlsx_copy() {
     let reopened = Workbook::open(copy, "a.xlsx", DateOrder::Dmy).unwrap();
     assert_eq!(val(&reopened, 0, "B3"), Value::text("東京"));
 }
+
+#[test]
+fn modern_formulas_recalculate_after_reopening() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    set(&mut wb, 0, "A1", "1");
+    set(&mut wb, 0, "A2", "2");
+    set(&mut wb, 0, "A3", "3");
+    set(&mut wb, 0, "B1", "=LET(amounts,FILTER(A1:A3,A1:A3>1,0),SUM(amounts))");
+    set(&mut wb, 0, "B2", "=SUM(TAKE(SORT(A1:A3,1,-1),2))");
+    let bytes = wb.to_bytes(Format::Xlsx).unwrap();
+    let mut wb = Workbook::open(bytes, "arrays.xlsx", DateOrder::Dmy).unwrap();
+    for address in ["B1", "B2"] {
+        assert_eq!(val(&wb, 0, address), Value::Number(5.));
+    }
+    set(&mut wb, 0, "A1", "6");
+    assert_eq!(val(&wb, 0, "B1"), Value::Number(11.));
+    assert_eq!(val(&wb, 0, "B2"), Value::Number(9.));
+}
+
+#[test]
+fn modern_spills_resize_block_and_undo_without_overwriting_cells() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    set(&mut wb, 0, "D1", "=B3+1");
+    set(&mut wb, 0, "A1", "3");
+    set(&mut wb, 0, "B1", "=SEQUENCE(A1,2)");
+    assert_eq!(val(&wb, 0, "B3"), Value::Number(5.));
+    assert_eq!(val(&wb, 0, "D1"), Value::Number(6.));
+    wb.undo().unwrap();
+    assert_eq!(val(&wb, 0, "B3"), Value::Empty);
+    assert_eq!(val(&wb, 0, "D1"), Value::Number(1.));
+    wb.redo().unwrap();
+    assert_eq!(val(&wb, 0, "C3"), Value::Number(6.));
+    set(&mut wb, 0, "A1", "2");
+    assert_eq!(val(&wb, 0, "B3"), Value::Empty);
+    set(&mut wb, 0, "C3", "Keep me");
+    set(&mut wb, 0, "A1", "3");
+    assert_eq!(val(&wb, 0, "B1"), Value::Error(CellError::Spill));
+    assert_eq!(val(&wb, 0, "C3"), Value::text("Keep me"));
+    assert_eq!(val(&wb, 0, "B2"), Value::Empty);
+    set(&mut wb, 0, "C3", "");
+    assert_eq!(val(&wb, 0, "C3"), Value::Number(6.));
+    let bytes = wb.to_bytes(Format::Xlsx).unwrap();
+    let mut wb = Workbook::open(bytes, "sequence.xlsx", DateOrder::Dmy).unwrap();
+    set(&mut wb, 0, "A1", "4");
+    assert_eq!(val(&wb, 0, "C4"), Value::Number(8.));
+    assert!(wb.apply(Op::SetCell { sheet: 0, at: at("B2"), input: "x".into() }).is_err());
+    set(&mut wb, 0, "B1", "=FILTER(B6:B7,B6:B7>0,42)");
+    assert_eq!(val(&wb, 0, "C4"), Value::Empty);
+    assert_eq!(val(&wb, 0, "B1"), Value::Number(42.));
+    wb.undo().unwrap();
+    assert_eq!(val(&wb, 0, "C4"), Value::Number(8.));
+}

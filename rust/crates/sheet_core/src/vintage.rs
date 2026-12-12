@@ -1,5 +1,5 @@
-//! Import older spreadsheets as a new workbook. Read only stored values.
-//! Never execute embedded scripts, formulas, links or database queries.
+//! Import older spreadsheets as a separate workbook. Decode supported
+//! local BIFF5 formulas. Never follow links or execute macros or queries.
 use crate::numfmt::DateOrder;
 use crate::refs::{MAX_COLS, MAX_ROWS};
 use crate::{Cell, CellRef, Imported, Sheet, SheetError, Value, Workbook};
@@ -362,6 +362,31 @@ fn exchange(b: &[u8], dif: bool, order: DateOrder) -> Result<Workbook> {
     import.finish()
 }
 
+fn number_styles(
+    book: &mut Workbook,
+    xfs: &[u16],
+    formats: &std::collections::HashMap<u16, String>,
+) -> Vec<u32> {
+    let mut ids = std::collections::HashMap::new();
+    xfs.iter()
+        .map(|&id| {
+            *ids.entry(id).or_insert_with(|| {
+                let code = formats
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| crate::numfmt::builtin_format(id as u32, &book.format_options()));
+                code.map_or(0, |num_fmt| {
+                    book.styles_changed = true;
+                    book.styles.intern(crate::style::CellStyle {
+                        num_fmt,
+                        ..crate::style::CellStyle::base()
+                    })
+                })
+            })
+        })
+        .collect()
+}
+
 // Excel 2–4 worksheet streams and Excel 5/95 Book streams. BIFF5's
 // BOUNDSHEET names and LABEL values use the workbook's single-byte code page.
 pub fn early_biff(b: &[u8]) -> bool {
@@ -372,6 +397,14 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
     let mut input = data;
     let (_, head) = record(&mut input)?;
     let mut import = Import::new(order, "xls");
+    let biff5 = word(data, 0)? == 0x0809;
+    let mut formats = std::collections::HashMap::new();
+    let mut xfs = Vec::new();
+    let mut cached = 0usize;
+    if biff5 {
+        import.book.warnings.clear();
+        import.book.warnings.push("Excel 5/95 import keeps supported local formulas, number formats and sizes. Linked data, charts and some styling are omitted. Save a new XLSX copy.".into());
+    }
     let mut enc = Encoding::WINDOWS_1252;
     let mut sheets = vec![];
     match word(head, 2)? {
@@ -384,6 +417,14 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                 0x42 => {
                     enc = Encoding::from_code_page(word(b, 0)? as u32)
                         .unwrap_or(Encoding::WINDOWS_1252)
+                }
+                0xe0 if biff5 && xfs.len() < 4096 => xfs.push(word(b, 2)?),
+                0x41e if biff5 && formats.len() < 4096 => {
+                    if let Some(&len) = b.get(2) {
+                        if let Some(raw) = b.get(3..3 + len as usize) {
+                            formats.insert(word(b, 0)?, enc.decode(raw).text);
+                        }
+                    }
                 }
                 0x22 => import.book.date1904 = word(b, 0)? != 0,
                 0x85 if b.get(5) == Some(&0) => {
@@ -404,6 +445,8 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
         }
     }
     import.book.sheets.clear();
+    let styles = number_styles(&mut import.book, &xfs, &formats);
+    let mut column_budget = 65536usize;
     let mut offsets = std::collections::HashSet::new();
     let mut budget = data.len();
     for (offset, name, visibility) in sheets {
@@ -436,6 +479,40 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                 enc = Encoding::from_code_page(word(b, 0)? as u32).unwrap_or(enc);
                 continue;
             }
+            if biff5 && matches!(id, 0x7d | 0x208 | 0x55 | 0x225) {
+                let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
+                match id {
+                    0x7d if b.len() >= 10 => {
+                        let width = f64::from(word(b, 4)?) / 256.;
+                        let hidden = word(b, 8)? & 1 != 0;
+                        for col in word(b, 0)?..=word(b, 2)?.min(255) {
+                            column_budget = column_budget.checked_sub(1).ok_or_else(large)?;
+                            let info = sheet.cols.entry(col as u32).or_default();
+                            info.width = Some(width.min(255.));
+                            info.custom_width = true;
+                            info.hidden = hidden;
+                        }
+                    }
+                    0x208 if b.len() >= 14 => {
+                        let flags = word(b, 12)?;
+                        let height = word(b, 6)?;
+                        if flags & 0x60 != 0 {
+                            let info = sheet.rows.entry(word(b, 0)? as u32).or_default();
+                            info.hidden = flags & 0x20 != 0;
+                            if flags & 0x40 != 0 && height & 0x8000 == 0 {
+                                info.height = Some((f64::from(height) / 20.).min(409.));
+                                info.custom_height = true;
+                            }
+                        }
+                    }
+                    0x55 => sheet.default_col_width = f64::from(word(b, 0)?.min(254)) + 0.71,
+                    0x225 => {
+                        sheet.default_row_height = (f64::from(word(b, 2)?) / 20.).clamp(1., 409.)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if matches!(id, 0x207 | 7) {
                 if let Some((r, c)) = pending.take() {
                     let (pos, n) = if id == 7 {
@@ -443,11 +520,19 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                     } else {
                         (2, word(b, 0)? as usize)
                     };
-                    import.put(
-                        r,
-                        c,
-                        Value::text(enc.decode(b.get(pos..pos + n).ok_or_else(damaged)?).text),
-                    )?;
+                    let text = enc.decode(b.get(pos..pos + n).ok_or_else(damaged)?).text;
+                    if let Some(cell) = import
+                        .book
+                        .sheets
+                        .last_mut()
+                        .and_then(|s| s.cell_mut(CellRef::new(r, c)))
+                    {
+                        import.text = import.text.checked_add(text.len()).ok_or_else(large)?;
+                        if import.text > import.book.limits.max_string_bytes {
+                            return Err(large());
+                        }
+                        cell.value = Value::text(text);
+                    }
                 }
                 continue;
             }
@@ -482,18 +567,25 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                         return Err(damaged());
                     }
                     for i in 0..(b.len() - 6) / 6 {
-                        import.put(
-                            r,
-                            c + i as u32,
-                            Value::Number(crate::xls::rk(dword(b, 6 + i * 6)?)),
-                        )?;
+                        let col = c + i as u32;
+                        import.put(r, col, Value::Number(crate::xls::rk(dword(b, 6 + i * 6)?)))?;
+                        if let Some(style) = styles.get(word(b, 4 + i * 6)? as usize) {
+                            if let Some(cell) = import
+                                .book
+                                .sheets
+                                .last_mut()
+                                .and_then(|s| s.cell_mut(CellRef::new(r, col)))
+                            {
+                                cell.style = *style;
+                            }
+                        }
                     }
                     continue;
                 }
                 _ if word(b, at + 6)? == 0xffff => match b[at] {
                     0 => {
                         pending = Some((r, c));
-                        continue;
+                        Value::text("")
                     }
                     1 => Value::Bool(b[at + 2] != 0),
                     2 => crate::xls::error_value(b[at + 2]),
@@ -502,7 +594,35 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                 _ => real(b, at)?,
             };
             import.put(r, c, val)?;
+            if biff5 {
+                let cell = import
+                    .book
+                    .sheets
+                    .last_mut()
+                    .and_then(|s| s.cell_mut(CellRef::new(r, c)))
+                    .ok_or_else(damaged)?;
+                cell.style = styles.get(word(b, 4)? as usize).copied().unwrap_or(0);
+                if id == 6 {
+                    let formula = crate::xls::formula::biff5(b, enc)
+                        .map(|text| crate::model::Formula::new(&text))
+                        .filter(|f| f.expr.is_some());
+                    if let Some(f) = formula {
+                        import.text = import.text.checked_add(f.text.len()).ok_or_else(large)?;
+                        if import.text > import.book.limits.max_string_bytes {
+                            return Err(large());
+                        }
+                        cell.formula = Some(Box::new(f));
+                    } else {
+                        cached += 1;
+                    }
+                }
+            }
         }
+    }
+    if cached != 0 {
+        import.book.warnings.push(format!(
+            "{cached} unsupported formulas use their stored results and will not update."
+        ));
     }
     import.finish()
 }
@@ -623,7 +743,13 @@ mod tests {
         pkg.set_rels(&rels);
         let mut rels = Rels::empty("xl/workbook.bin");
         let id = rels.add(&rel::uri(rel::WORKSHEET), "xl/worksheets/sheet1.bin");
+        rels.add(&rel::uri(rel::STYLES), "xl/styles.bin");
         pkg.set_rels(&rels);
+        // BrtBeginCellXFs, BrtXF (built-in percent format), BrtEndCellXFs.
+        pkg.set(
+            "xl/styles.bin",
+            vec![0xe9, 4, 4, 1, 0, 0, 0, 0x2f, 4, 0, 0, 10, 0, 0xea, 4, 0],
+        );
         let fields = [[0; 8].to_vec(), wide(&id), wide("Report")].concat();
         let mut book = vec![0x83, 1, 0, 0x9c, 1, fields.len() as u8];
         book.extend(fields);
@@ -635,7 +761,11 @@ mod tests {
         sheet.extend([0x0f, 5, 0, 0, 0, 0, 1, 0x92, 1, 0, 0x82, 1, 0]);
         pkg.set("xl/worksheets/sheet1.bin", sheet.clone());
         let file = pkg.save().unwrap();
-        let book = Workbook::open(file.clone(), "new.xlsb", DateOrder::Dmy).unwrap();
+        let mut book = Workbook::open(file.clone(), "new.xlsb", DateOrder::Dmy).unwrap();
+        let bytes = book.to_bytes(Format::Xlsx).unwrap();
+        let copy = Workbook::open(bytes, "copy.xlsx", DateOrder::Dmy).unwrap();
+        let style = copy.sheets[0].cell(CellRef::new(0, 0)).unwrap().style;
+        assert_eq!(copy.styles.get(style).num_fmt, "0.00%");
         assert_eq!(
             book.sheets[0].cell(CellRef::new(0, 1)).unwrap().value,
             Value::Bool(true)
@@ -653,6 +783,54 @@ mod tests {
             b,
         ]
         .concat()
+    }
+    #[test]
+    fn biff5_live_formula_and_unsupported_cache() {
+        let formula = |col, tokens: &[u8]| {
+            let mut f = vec![0; 22];
+            f[2] = col;
+            f[6..14].copy_from_slice(&30f64.to_le_bytes());
+            f[20] = tokens.len() as u8;
+            f.extend_from_slice(tokens);
+            rec(6, &f)
+        };
+        let wb = [
+            rec(0x809, &[0, 5, 5, 0, 0, 0, 0, 0]),
+            rec(0xe0, &[0, 0, 14, 0]),
+            rec(0x85, &[40, 0, 0, 0, 0, 0, 5, b'S', b'a', b'l', b'e', b's']),
+            rec(10, &[]),
+            rec(0x809, &[0, 5, 16, 0, 0, 0, 0, 0]),
+            rec(0x7d, &[0, 0, 0, 0, 0, 22, 0, 0, 0, 0]),
+            rec(0x203, &[&[0; 6][..], &10f64.to_le_bytes()].concat()),
+            rec(
+                0x203,
+                &[&[1, 0, 0, 0, 0, 0][..], &20f64.to_le_bytes()].concat(),
+            ),
+            formula(1, &[0x25, 0, 0xc0, 1, 0xc0, 0, 0, 0x22, 1, 4, 0]),
+            formula(2, &[0x01]),
+            rec(10, &[]),
+        ]
+        .concat();
+        let mut book =
+            Workbook::open(doc_cfb::build(&[("Book", &wb)]), "old.xls", DateOrder::Dmy).unwrap();
+        let xlsx = book.to_bytes(Format::Xlsx).unwrap();
+        let mut saved = Workbook::open(xlsx, "copy.xlsx", DateOrder::Dmy).unwrap();
+        assert_eq!(saved.sheets[0].col_width(0), 22.);
+        saved
+            .apply(crate::edit::Op::SetCell {
+                sheet: 0,
+                at: CellRef::new(0, 0),
+                input: "12".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            saved.sheets[0].value(CellRef::new(0, 1)),
+            Value::Number(32.)
+        );
+        assert_eq!(
+            saved.sheets[0].value(CellRef::new(0, 2)),
+            Value::Number(30.)
+        );
     }
     #[test]
     fn old_excel() {

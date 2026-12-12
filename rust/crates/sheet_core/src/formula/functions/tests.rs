@@ -656,3 +656,29 @@ fn concatenation_stops_at_excels_text_limit() {
     assert_eq!(g.eval("LEN(REPT(\"a\",30000)&REPT(\"b\",2767))"), Value::Number(32767.0));
     assert_eq!(g.eval("\"a\"&1&TRUE"), Value::text("a1TRUE"));
 }
+
+#[test]
+fn modern_array_operations() {
+    check(&mut sample(), &[
+        (r#"LET(items,FILTER(B2:B5,D2:D5="North"),SUM(items))"#, n(40.)),
+        ("LET(rate,3,LET(rate,5,rate)+rate)", n(8.)),
+        ("_xlfn.LET(_xlpm.price,4,_xlpm.price*2)", n(8.)),
+        ("SUM(SEQUENCE(2,3,2,2))", n(42.)),
+        ("INDEX(SORTBY(A2:A5,D2:D5,1,B2:B5,-1),1)", t("Cherry")),
+        ("SUM(VSTACK(B2:B3,B4:B5))", n(65.)),
+        ("INDEX(HSTACK(A2:A5,B2:B4),4,2)", e(CellError::NA)),
+        ("INDEX(HSTACK(A2:A5,B2:B4),2,2)", n(20.)),
+        ("SORTBY(A2:B5,D2:D4)", e(CellError::Value)),
+        ("ROWS(UNIQUE(A2:A6))", n(4.)),
+        ("ROWS(UNIQUE(A2:A6,FALSE,TRUE))", n(3.)),
+        ("INDEX(SORT(B2:B5,1,-1),2)", n(20.)),
+        ("SUM(TAKE(DROP(B2:B5,1),-2))", n(35.)),
+        ("SUM(CHOOSEROWS(CHOOSECOLS(A2:C5,2),-1,1))", n(15.)),
+        ("INDEX(TOCOL(SEQUENCE(2,3),0,TRUE),2)", n(4.)),
+        ("COLUMNS(TOROW(B2:C5))", n(8.)),
+        ("FILTER(B2:B5,B2:B5>50,42)", n(42.)),
+        ("FILTER(B2:B5,B2:B5>50)", e(CellError::Calc)),
+        ("FILTER(B2:B5,B2:B3)", e(CellError::Value)),
+        ("SEQUENCE(1048576,16384)", e(CellError::Num)),
+    ]);
+}

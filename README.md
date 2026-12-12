@@ -3,6 +3,19 @@
 DocHelper's spreadsheet engine (Excel, OpenDocument and CSV), written from
 scratch in Rust, with a Dart API over `dart:ffi`.
 
+The evaluator handles `LET`, `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`,
+`UNIQUE`, `TAKE`, `DROP`, `CHOOSECOLS`, `CHOOSEROWS`, `TOCOL`, `TOROW`,
+`HSTACK` and `VSTACK`. Direct array results can grow or shrink up to
+100,000 cells within the workbook budget. Existing data blocks the spill.
+Save writes the calculated range using XLSX array formula syntax. Spill
+operators and arbitrary dynamic Excel metadata are outside this subset.
+
+`SheetLayout.charts` supplies previews for worksheet drawings and chart
+sheets. Local single-row or single-column ranges use current values.
+Other sources keep the saved cache. Refresh the layout after editing
+source cells. Original DrawingML parts are preserved, including cached
+values. This engine does not rewrite chart definitions or their caches.
+
 `rust/crates/sheet_core`:
 
 | Module | What it does |
@@ -17,9 +30,9 @@ scratch in Rust, with a Dart API over `dart:ffi`.
 | `xlsx` | XLSX/XLSM read and in-place write: unchanged parts copied byte for byte, only changed sheets regenerated, styles and shared strings appended, `calcChain.xml` dropped |
 | `ods` | ODS read and in-place write: unchanged tables kept verbatim, OpenFormula translated both ways, comments, validations and conditional formats kept |
 | `xls` | Excel 97-2003 and WPS Spreadsheets (BIFF8 in an OLE2 file) read: values, shared strings, formulas decompiled to text (shared and array formulas, 3-D references, names), number formats, fonts, fills, borders, merges, sizes and frozen panes; saved as XLSX |
-| `vintage` | Reads stored values from BIFF2–4 worksheets, Excel 5/95 workbooks, WKS/WK1, DBF, SYLK and DIF. Skips deleted DBF records and leaves memo files alone. |
+| `vintage` | Reads supported local formulas, formats and sizes from Excel 5/95 and stored values from BIFF2–4 worksheets, WKS/WK1, DBF, SYLK and DIF. Skips deleted DBF records and leaves memo files alone. |
 | `doc_iwork` through `vintage/packaged` | Imports Apple Numbers XML and IWA workbooks as XLSX. Each table becomes a worksheet. Table names are shortened and disambiguated to fit Excel. Stored values include cached formula results. Text columns widen to fit labels up to a limit of 52 character widths. Wider tables may print across more pages. Dates, timestamps and durations stay numeric with standard XLSX formats and wider columns. Dates outside 1900–9999 and negative or very long durations use day counts with a warning. Original styling, charts and formula definitions are omitted. |
-| `vintage/packaged` | Imports stored worksheet values from binary Excel (XLSB) and OpenOffice Calc (SXC). Uses local package relationships only. The new XLSX omits styling, macros, charts and formulas. Dates may appear as numbers. |
+| `vintage/packaged` | Imports stored worksheet values from binary Excel (XLSB) and OpenOffice Calc (SXC). Uses local package relationships only. XLSB retains number formats and row and column sizes. The new XLSX omits macros, charts and formulas. Unformatted dates may appear as numbers. |
 | `csv` | CSV/TSV with encoding, delimiter and `sep=` detection; each field's text kept until edited |
 | `pdf` | Printing to PDF: pages down then across, fit-to-width for slightly wide sheets, fills, borders, alignment, wrapping, merged cells, overflowing text |
 

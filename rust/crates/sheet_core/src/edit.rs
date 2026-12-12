@@ -475,7 +475,14 @@ impl Workbook {
         match change {
             Change::Cells { sheet, cells, layout } => {
                 let s = &mut self.sheets[*sheet];
+                let mut released = Vec::new();
                 for (at, before, after) in cells.iter() {
+                    if let Some(range) = s.cell(*at).and_then(Cell::spill_range) {
+                        for member in range.iter().skip(1) {
+                            s.release_spill_cell(*at, member);
+                            released.push((*sheet, member));
+                        }
+                    }
                     let target = if undo { before } else { after };
                     match target {
                         Some(c) => s.set(*at, c.clone()),
@@ -488,7 +495,7 @@ impl Workbook {
                     if undo { b } else { a }.apply(s);
                 }
                 s.modified = true;
-                let keys: Vec<Key> = cells.iter().map(|(at, _, _)| (*sheet, *at)).collect();
+                let keys: Vec<Key> = cells.iter().map(|(at, _, _)| (*sheet, *at)).chain(released).collect();
                 for (at, _, _) in cells {
                     if self.sheets[*sheet].cell(*at).is_some_and(|c| c.formula.is_some()) {
                         self.index_formula(*sheet, *at);
@@ -541,7 +548,9 @@ impl Workbook {
                 for range in ranges {
                     let cells: Vec<CellRef> = self.sheets[sheet].cells_in(clip(range)).map(|(at, _)| at).collect();
                     for at in cells {
-                        if self.blocks_array_edit(sheet, at, range) {
+                        if self.sheets[sheet].cell(at).and_then(Cell::spill_range).is_some() && !matches!(what, ClearWhat::Formats) {
+                            self.release_spill(sheet, at, rec);
+                        } else if self.blocks_array_edit(sheet, at, range) {
                             return refuse("You can't change part of an array formula.");
                         }
                         rec.touch(self, at);
@@ -685,9 +694,20 @@ impl Workbook {
         !(scope.contains(range.start) && scope.contains(range.end))
     }
 
+    fn release_spill(&mut self, sheet: usize, at: CellRef, rec: &mut Recorder) {
+        if let Some(range) = self.sheets[sheet].cell(at).and_then(Cell::spill_range) {
+            for member in range.iter().skip(1) {
+                rec.touch(self, member);
+                self.sheets[sheet].release_spill_cell(at, member);
+            }
+        }
+    }
+
     /// Type into a cell.
     fn set_input(&mut self, sheet: usize, at: CellRef, text: &str, rec: &mut Recorder) -> Result<(), EditError> {
-        if self.blocks_array_edit(sheet, at, Range::cell(at)) {
+        if self.sheets[sheet].cell(at).and_then(Cell::spill_range).is_some() {
+            self.release_spill(sheet, at, rec);
+        } else if self.blocks_array_edit(sheet, at, Range::cell(at)) {
             let anchor_is_single = self.sheets[sheet]
                 .cell(at)
                 .and_then(|c| c.formula.as_ref())

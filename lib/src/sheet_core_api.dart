@@ -344,7 +344,7 @@ class CellWindow {
 
 /// Column widths, row heights and merges of a whole sheet.
 class SheetLayout {
-  const SheetLayout(this.cols, this.rows, this.merges);
+  const SheetLayout(this.cols, this.rows, this.merges, [this.charts = const []]);
 
   factory SheetLayout.fromJson(Map<String, dynamic> j) => SheetLayout(
     {
@@ -356,11 +356,13 @@ class SheetLayout {
         r[0] as int: (height: (r[1] as num).toDouble(), hidden: r[2] == true),
     },
     [for (final m in (j['merges'] as List).cast<List>()) CellRange.fromJson(m)],
+    (j['charts'] as List? ?? const []).cast<Map<String, dynamic>>(),
   );
 
   final Map<int, ({double width, bool hidden})> cols;
   final Map<int, ({double height, bool hidden})> rows;
   final List<CellRange> merges;
+  final List<Map<String, dynamic>> charts;
 }
 
 /// One side of a cell's border.
