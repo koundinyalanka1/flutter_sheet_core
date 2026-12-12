@@ -70,17 +70,12 @@ impl DepIndex {
     fn add(&mut self, wb: &Workbook, sheet: usize, cell: CellRef, expr: &Expr) {
         let key = (sheet, cell);
         self.remove(key);
-        let mut dynamic = false;
-        for name in expr.functions() {
-            if matches!(name, "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "OFFSET" | "INDIRECT") {
-                dynamic = true;
-            }
-        }
+        let mut areas = Vec::new();
+        let mut visited = HashSet::default();
+        let dynamic = collect_areas(wb, expr, sheet, &mut areas, &mut visited, 0);
         if dynamic || (expr.spills() && wb.sheets[sheet].value(cell) == Value::Error(CellError::Spill)) {
             self.always.insert(key);
         }
-        let mut areas = Vec::new();
-        collect_areas(wb, expr, sheet, &mut areas, 0);
         self.areas.insert(key, areas.clone());
         for (s, range) in areas {
             if range.cell_count() == 1 {
@@ -121,10 +116,15 @@ impl DepIndex {
 }
 
 /// The areas a formula reads directly (names expanded).
-fn collect_areas(wb: &Workbook, expr: &Expr, sheet: usize, out: &mut Vec<(usize, Range)>, depth: usize) {
-    if depth > 8 {
-        return;
+fn collect_areas(
+    wb: &Workbook, expr: &Expr, sheet: usize, out: &mut Vec<(usize, Range)>,
+    visited: &mut HashSet<String>, depth: usize,
+) -> bool {
+    if depth > 16 {
+        // Refresh conservatively when the dependency chain exceeds the limit.
+        return true;
     }
+    let mut volatile = false;
     expr.walk(&mut |e| match e {
         Expr::Ref(r) => {
             let Some(area) = r.area else { return };
@@ -146,13 +146,21 @@ fn collect_areas(wb: &Workbook, expr: &Expr, sheet: usize, out: &mut Vec<(usize,
                 out.push((s, range));
             }
         }
-        Expr::Name(name) => {
-            if let Some(inner) = wb.name_expr(name, sheet) {
-                collect_areas(wb, &inner, sheet, out, depth + 1);
+        Expr::Call(name, _) if matches!(name.as_str(),
+            "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "OFFSET" | "INDIRECT"
+        ) => volatile = true,
+        Expr::Call(name, _) if crate::formula::functions::is_known(name) => {}
+        Expr::Name(name) | Expr::Call(name, _) if !wb.names.is_empty() => {
+            // Recursive calls and shared subexpressions expand only once.
+            if visited.insert(name.to_ascii_uppercase()) {
+                if let Some(inner) = wb.name_expr(name, sheet) {
+                    volatile |= collect_areas(wb, &inner, sheet, out, visited, depth + 1);
+                }
             }
         }
         _ => {}
     });
+    volatile
 }
 
 /// Recalculation state kept with a workbook.
@@ -727,6 +735,10 @@ impl Grid for Calc<'_> {
 
     fn sheet_count(&self) -> usize {
         self.wb.sheets.len()
+    }
+
+    fn definition(&self, name: &str, sheet: usize) -> Option<Arc<Expr>> {
+        self.wb.name_expr(name, sheet)
     }
 
     fn defined_name(&self, name: &str, sheet: usize) -> Option<Expr> {

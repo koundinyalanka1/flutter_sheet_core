@@ -276,7 +276,7 @@ pub extern "C" fn sheet_layout_json(handle: i64, sheet: i64) -> *mut c_char {
                 "truncated": c.truncated, "editableTitle": c.editable_title,
                 "series": c.series.iter().map(|s| json!({
                     "name": s.name, "color": s.color, "values": s.values, "x": s.x,
-                    "kind": s.kind, "secondary": s.secondary,
+                    "kind": s.kind, "secondary": s.secondary, "editableName": s.editable_name,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>();
             to_json(&json!({"charts": charts, "cols": cols, "rows": rows, "merges": sh.merges.iter().map(|m| range_json(*m)).collect::<Vec<_>>()}))
@@ -454,7 +454,7 @@ fn range(r: RangeJson) -> Range {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum OpJson {
-    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)> },
+    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)>, #[serde(default)] names: Vec<(usize, String)> },
     Set { sheet: usize, row: u32, col: u32, input: String },
     SetBlock { sheet: usize, row: u32, col: u32, rows: Vec<Vec<String>> },
     Clear { sheet: usize, ranges: Vec<RangeJson>, #[serde(default)] what: Option<String> },
@@ -506,7 +506,7 @@ enum OpJson {
 impl OpJson {
     fn into_op(self) -> Op {
         match self {
-            OpJson::FormatChart { sheet, index, title, colors } => Op::FormatChart { sheet, index, title, colors },
+            OpJson::FormatChart { sheet, index, title, colors, names } => Op::FormatChart { sheet, index, title, colors, names },
             OpJson::Set { sheet, row, col, input } => Op::SetCell { sheet, at: CellRef::new(row, col), input },
             OpJson::SetBlock { sheet, row, col, rows } => Op::SetCells { sheet, at: CellRef::new(row, col), rows },
             OpJson::Clear { sheet, ranges, what } => Op::Clear {

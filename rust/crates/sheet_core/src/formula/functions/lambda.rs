@@ -1,4 +1,4 @@
-//! Excel's inline LAMBDA helpers. No host functions, recursion or scripts.
+//! Inline and workbook-defined Excel LAMBDA functions. No external code.
 use super::super::eval::{local_name, Array, Eval, Evaluator};
 use super::{array_arg, arrays::reserve, Expr};
 use crate::value::{CellError, Value};
@@ -14,27 +14,60 @@ pub(super) fn call(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval
         }
         _ => return None,
     };
-    let Some(Expr::Call(func, parts)) = args.last() else {
-        // A named function can come from a definition or an add-in. Keep
-        // Excel's saved value when we cannot resolve its body.
-        ev.unsupported = true;
-        return Some(Eval::error(CellError::Name));
+    let last = args.last()?;
+    let definition = match last {
+        Expr::Name(n) => ev.grid.definition(n, ev.sheet),
+        _ => None,
     };
-    if func != "LAMBDA" || parts.len() != arity + 1 {
+    let Some((params, body)) = signature(definition.as_deref().unwrap_or(last), arity) else {
+        if matches!(last, Expr::Name(_)) && definition.is_none() {
+            ev.unsupported = true;
+            return Some(Eval::error(CellError::Name));
+        }
         return Some(Eval::error(CellError::Value));
+    };
+    Some(run(ev, name, args, &params, body, definition.is_some()).unwrap_or_else(Eval::error))
+}
+
+pub(super) fn named(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval> {
+    let definition = ev.grid.definition(name, ev.sheet)?;
+    if !matches!(definition.as_ref(), Expr::Call(f, _) if f == "LAMBDA") {
+        return None;
     }
-    let mut params: Vec<String> = Vec::new();
+    let Some((params, body)) = signature(&definition, args.len()) else {
+        return Some(Eval::error(CellError::Value));
+    };
+    let values = args.iter().map(|arg| ev.eval(arg)).collect();
+    Some(ev.named_body(&params, body, values))
+}
+
+pub(super) fn valid(expr: &Expr) -> bool {
+    let Expr::Call(_, args) = expr else {
+        return false;
+    };
+    signature(expr, args.len().saturating_sub(1)).is_some()
+}
+
+fn signature(expr: &Expr, arity: usize) -> Option<(Vec<String>, &Expr)> {
+    let Expr::Call(func, parts) = expr else {
+        return None;
+    };
+    if func != "LAMBDA" || arity > 253 || parts.len() != arity + 1 {
+        return None;
+    }
+    if matches!(parts.last(), Some(Expr::Missing)) {
+        return None;
+    }
+    let mut params: Vec<String> = Vec::with_capacity(arity);
     for p in &parts[..arity] {
-        let Expr::Name(text) = p else {
-            return Some(Eval::error(CellError::Value));
-        };
+        let Expr::Name(text) = p else { return None };
         let key = local_name(text);
         if key.is_empty() || params.iter().any(|s| s.eq_ignore_ascii_case(key)) {
-            return Some(Eval::error(CellError::Value));
+            return None;
         }
         params.push(key.into());
     }
-    Some(run(ev, name, args, &params, &parts[arity]).unwrap_or_else(Eval::error))
+    Some((params, &parts[arity]))
 }
 
 fn run(
@@ -43,6 +76,7 @@ fn run(
     args: &[Expr],
     params: &[String],
     body: &Expr,
+    named: bool,
 ) -> Result<Eval, CellError> {
     let fold = matches!(name, "REDUCE" | "SCAN");
     let mut inputs = Vec::new();
@@ -130,7 +164,16 @@ fn run(
                 }
             }
         };
-        let result = ev.invoke(params, body, values);
+        let result = if named {
+            let result = ev.named_body(params, body, values);
+            if ev.is_multi(&result) {
+                Value::Error(CellError::Calc)
+            } else {
+                ev.scalar(result)
+            }
+        } else {
+            ev.invoke(params, body, values)
+        };
         if let Value::Text(s) = &result {
             bytes = bytes.saturating_add(s.len());
             if bytes > 16 << 20 {

@@ -705,6 +705,43 @@ mod tests {
     }
 
     #[test]
+    fn old_calc_converts_typed_values_and_relative_formulas() {
+        let mut pkg = doc_opc::Package::empty();
+        pkg.set("content.xml", br#"<office:document-content xmlns:office="http://openoffice.org/2000/office" xmlns:table="http://openoffice.org/2000/table">
+            <office:body><table:table table:name="Hours">
+            <table:table-row>
+              <table:table-cell table:value-type="float" table:value="8"/>
+              <table:table-cell table:value-type="percentage" table:value="0.25"/>
+              <table:table-cell table:value-type="date" table:date-value="2024-02-29"/>
+              <table:table-cell table:value-type="time" table:time-value="PT36H"/>
+              <table:table-cell table:formula="=SUM([.A1];[.B1])" table:number-columns-repeated="2"/>
+              <table:table-cell table:formula="=DDE(&quot;app&quot;;&quot;file&quot;;&quot;cell&quot;)" table:value-type="float" table:value="99"/>
+              <table:table-cell table:formula="=Unknown()"/>
+            </table:table-row>
+            <table:table-row table:number-rows-repeated="2">
+              <table:table-cell table:formula="oooc:=[.A1]*[.$B$1]"/>
+            </table:table-row></table:table></office:body></office:document-content>"#.to_vec());
+        let mut wb = Workbook::open(pkg.save().unwrap(), "hours.sxc", DateOrder::Dmy).unwrap();
+        assert_eq!(wb.sheets[0].value(CellRef::new(1, 0)), Value::Number(2.));
+        assert_eq!(wb.sheets[0].value(CellRef::new(2, 0)), Value::Number(0.5));
+        assert!(wb.warnings.iter().any(|w| w.contains("no saved result")));
+        let bytes = wb.to_bytes(crate::model::Format::Xlsx).unwrap();
+        let mut copy = Workbook::open(bytes, "hours.xlsx", DateOrder::Dmy).unwrap();
+        let date = crate::datetime::iso_to_serial("2024-02-29", false).unwrap();
+        let at = |c| copy.sheets[0].cell(CellRef::new(0, c)).unwrap();
+        assert_eq!(at(2).value, Value::Number(date));
+        assert_eq!(copy.styles.get(at(2).style).num_fmt, "yyyy-mm-dd");
+        assert_eq!(copy.styles.get(at(1).style).num_fmt, "0.00%");
+        assert_eq!(at(3).value, Value::Number(1.5));
+        assert_eq!(at(4).value, Value::Number(8.25));
+        assert_eq!(at(5).value, Value::Number(date + 0.25));
+        assert_eq!(at(6).value, Value::Number(99.));
+        assert!(at(6).formula.is_none());
+        copy.apply(crate::edit::Op::SetCell { sheet: 0, at: CellRef::new(0, 0), input: "16".into() }).unwrap();
+        assert_eq!(copy.sheets[0].value(CellRef::new(2, 0)), Value::Number(1.));
+    }
+
+    #[test]
     fn old_calc_repeated_values_and_limits() {
         fn package(rows: u32) -> Vec<u8> {
             let mut pkg = doc_opc::Package::empty();

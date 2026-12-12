@@ -23,6 +23,10 @@ pub trait Grid {
     fn sheet_count(&self) -> usize;
     /// A defined name, as seen from `sheet`.
     fn defined_name(&self, name: &str, sheet: usize) -> Option<Expr>;
+    /// Share the definition when a named function calls itself.
+    fn definition(&self, name: &str, sheet: usize) -> Option<Arc<Expr>> {
+        self.defined_name(name, sheet).map(Arc::new)
+    }
     fn format_options(&self) -> FormatOptions;
     /// The current date and time as a serial, in local time.
     fn now(&self) -> f64;
@@ -172,6 +176,8 @@ pub struct Evaluator<'g> {
     pub sheet: usize,
     pub cell: CellRef,
     depth: usize,
+    name_depth: usize,
+    calls_left: usize,
     locals: Vec<(String, Eval)>,
     // Limit generated arrays across the whole expression, including nested LETs.
     pub(crate) array_budget: usize,
@@ -201,6 +207,8 @@ impl<'g> Evaluator<'g> {
             sheet,
             cell,
             depth: 0,
+            name_depth: 0,
+            calls_left: 8192,
             locals: Vec::new(),
             array_budget: 1_000_000,
             unsupported: false,
@@ -232,7 +240,7 @@ impl<'g> Evaluator<'g> {
     pub fn eval(&mut self, expr: &Expr) -> Eval {
         self.depth += 1;
         let result = if self.depth > MAX_DEPTH || self.grid.interrupted() {
-            Eval::error(CellError::Calc)
+            Eval::error(if self.name_depth > 0 { CellError::Num } else { CellError::Calc })
         } else {
             self.eval_inner(expr)
         };
@@ -251,6 +259,23 @@ impl<'g> Evaluator<'g> {
             Some(range) => Eval::Ref(vec![SheetArea {sheet:a.sheet, range}]),
             None => Eval::error(CellError::Ref),
         }
+    }
+
+    /// Evaluate arguments in the caller, then use a fresh local scope.
+    /// The depth limit protects the stack. The shared call budget also
+    /// bounds branching recursion even when each branch is shallow.
+    pub(crate) fn named_body(&mut self, params: &[String], body: &Expr, values: Vec<Eval>) -> Eval {
+        if self.name_depth >= 16 || self.calls_left == 0 {
+            return Eval::error(CellError::Num);
+        }
+        self.calls_left -= 1;
+        self.name_depth += 1;
+        let outer = std::mem::take(&mut self.locals);
+        self.locals.extend(params.iter().cloned().zip(values));
+        let result = self.eval(body);
+        self.locals = outer;
+        self.name_depth -= 1;
+        result
     }
 
     /// Inline lambdas use lexical scope. Only the supplied arguments are
@@ -303,8 +328,8 @@ impl<'g> Evaluator<'g> {
                     }
                     return value.clone();
                 }
-                match self.grid.defined_name(name, self.sheet) {
-                    Some(e) => self.eval(&e),
+                match self.grid.definition(name, self.sheet) {
+                    Some(e) => self.named_body(&[], &e, Vec::new()),
                     None => Eval::error(CellError::Name),
                 }
             }

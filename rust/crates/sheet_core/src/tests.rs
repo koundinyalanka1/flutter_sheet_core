@@ -685,3 +685,65 @@ fn lambda_results_and_spill_references_follow_resizing_and_save() {
     assert_eq!(val(&wb,0,"C1"),Value::Number(5.));
     assert_eq!(val(&wb,0,"E4"),Value::Empty);
 }
+
+fn define(wb: &mut Workbook, name: &str, body: &str, sheet: Option<usize>) {
+    wb.apply(Op::DefineName { name: name.into(), refers_to: body.into(), sheet }).unwrap();
+}
+
+#[test]
+fn named_functions_recurse_recalculate_and_reopen() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    define(&mut wb, "ProductTo", "=LAMBDA(x,IF(x<=1,1,x*ProductTo(x-1)))", None);
+    define(&mut wb, "Net", "=LAMBDA(amount,amount*$B$1)", None);
+    set(&mut wb, 0, "B1", "4");
+    set(&mut wb, 0, "B2", "=ProductTo(B1)");
+    set(&mut wb, 0, "B3", "=Net(2)");
+    set(&mut wb, 0, "C1", "=MAP(SEQUENCE(3),Net)");
+    assert_eq!(val(&wb, 0, "B2"), n(24.));
+    assert_eq!(val(&wb, 0, "B3"), n(8.));
+    assert_eq!(val(&wb, 0, "C3"), n(12.));
+    let bytes = wb.to_bytes(Format::Xlsx).unwrap();
+    let mut wb = Workbook::open(bytes, "functions.xlsx", DateOrder::Dmy).unwrap();
+    set(&mut wb, 0, "B1", "6");
+    assert_eq!(val(&wb, 0, "B2"), n(720.));
+    assert_eq!(val(&wb, 0, "B3"), n(12.));
+    assert_eq!(val(&wb, 0, "C3"), n(18.));
+    define(&mut wb, "Net", "=LAMBDA(amount,amount+1)", Some(0));
+    assert_eq!(val(&wb, 0, "C3"), n(4.));
+    assert_eq!(val(&wb, 0, "B3"), n(3.));
+    wb.undo().unwrap();
+    assert_eq!(val(&wb, 0, "B3"), n(12.));
+    assert_eq!(val(&wb, 0, "C3"), n(18.));
+    wb.redo().unwrap();
+    assert_eq!(val(&wb, 0, "C3"), n(4.));
+}
+
+#[test]
+fn named_functions_isolate_arguments_and_bound_recursive_work() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    define(&mut wb, "tax", "=3", None);
+    define(&mut wb, "AddTax", "=LAMBDA(x,x+tax)", None);
+    set(&mut wb, 0, "A1", "=LET(tax,8,AddTax(tax))");
+    assert_eq!(val(&wb, 0, "A1"), n(11.));
+    set(&mut wb, 0, "A1", "=AddTax(1,2)");
+    assert_eq!(val(&wb, 0, "A1"), Value::Error(CellError::Value));
+    define(&mut wb, "Forever", "=LAMBDA(x,Forever(x))", None);
+    set(&mut wb, 0, "A1", "=Forever(1)");
+    assert_eq!(val(&wb, 0, "A1"), Value::Error(CellError::Num));
+    define(&mut wb, "SplitIt", "=LAMBDA(x,SplitIt(x)+SplitIt(x))", None);
+    set(&mut wb, 0, "A1", "=SplitIt(0)");
+    assert_eq!(val(&wb, 0, "A1"), Value::Error(CellError::Num));
+}
+
+#[test]
+fn reject_invalid_function_definitions_before_changing_the_workbook() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    for (name, body) in [
+        ("SUM", "LAMBDA(x,x)"), ("Cost", "LAMBDA(x,X,x+1)"),
+        ("Cost", "LAMBDA(A1,A1+1)"), ("Cost", "LAMBDA(x,)"),
+    ] {
+        let op = Op::DefineName { name: name.into(), sheet: None, refers_to: body.into() };
+        assert!(wb.apply(op).is_err(), "{name} = {body}");
+        assert!(wb.names.is_empty());
+    }
+}

@@ -1,4 +1,4 @@
-//! Local Excel Binary Workbook formulas and stored values from early OpenOffice Calc.
+//! Local formulas and stored values from Excel Binary Workbooks and early OpenOffice Calc.
 //! Rebuild a clean workbook so unsupported tokens, macros, external targets and
 //! unrelated package parts never enter the new spreadsheet.
 use super::*;
@@ -470,7 +470,95 @@ fn calc_value(cell: &Element) -> Result<Option<Value>> {
     });
     Ok((!text.is_empty()).then(|| Value::text(text)))
 }
+/// Convert only simple, local expressions. A cached value is safer than
+/// rewriting a matrix, external reference or add-in call as an Excel formula.
+fn calc_formula(cell: &Element) -> Option<(crate::formula::Expr, usize)> {
+    use crate::formula::Expr;
+    let raw = attribute(cell, "formula")?.trim();
+    if raw.len() > 4096
+        || raw.contains('#')
+        || !raw.starts_with('=') && !raw.starts_with("oooc:=") && !raw.starts_with("of:=")
+        || attribute(cell, "number-matrix-columns-spanned").is_some()
+        || attribute(cell, "number-matrix-rows-spanned").is_some()
+    {
+        return None;
+    }
+    let text = crate::ods::formula::of_to_excel(raw);
+    let expr = crate::formula::parse(&text).ok()?;
+    let mut safe = true;
+    let mut nodes = 0;
+    expr.walk(&mut |e| {
+        nodes += 1;
+        safe &= match e {
+            Expr::Call(name, _) => matches!(
+                name.as_str(),
+                "SUM"
+                    | "AVERAGE"
+                    | "MIN"
+                    | "MAX"
+                    | "COUNT"
+                    | "COUNTA"
+                    | "ROUND"
+                    | "ABS"
+                    | "IF"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "TRUE"
+                    | "FALSE"
+                    | "DATE"
+                    | "DAY"
+                    | "MONTH"
+                    | "YEAR"
+                    | "TIME"
+                    | "PRODUCT"
+                    | "SUMIF"
+                    | "COUNTIF"
+            ),
+            Expr::Ref(r) => r.sheet.is_none() && r.last_sheet.is_none() && r.area.is_some(),
+            Expr::Name(_) | Expr::Structured(_) | Expr::Array(_) => false,
+            _ => true,
+        };
+    });
+    (safe && nodes <= 256).then_some((expr, nodes))
+}
+
+fn calc_display(cell: &Element, value: &mut Option<Value>) -> Option<(&'static str, f64)> {
+    let kind = attribute(cell, "value-type")?;
+    if kind == "percentage" {
+        return Some(("0.00%", 12.));
+    }
+    let Some(Value::Text(raw)) = value else {
+        return None;
+    };
+    let (serial, display) = match kind {
+        "date" => {
+            let n = crate::datetime::iso_to_serial(raw, false)?;
+            let style = if raw.contains('T') {
+                ("yyyy-mm-dd hh:mm:ss", 23.)
+            } else {
+                ("yyyy-mm-dd", 13.)
+            };
+            (n, style)
+        }
+        "time" => (crate::datetime::iso_duration_days(raw)?, ("[h]:mm:ss", 17.)),
+        _ => return None,
+    };
+    if !(0.0..crate::datetime::MAX_DATE_SERIAL + 1.).contains(&serial) {
+        return None;
+    }
+    *value = Some(Value::Number(serial));
+    Some(display)
+}
+
 fn calc(pkg: &Package, import: &mut Import) -> Result<()> {
+    use crate::formula::adjust::offset_references;
+    use crate::model::Formula;
+    let mut nodes_left = 1_000_000usize;
+    let mut cached = 0u64;
+    let mut missing = false;
+    import.book.warnings.clear();
+    import.book.warnings.push("Calc import keeps supported local formulas, dates, durations and percentages. Charts, links and some formatting are omitted. Save an XLSX copy.".into());
     let doc = pkg.read_xml("content.xml")?;
     let body = doc
         .root
@@ -511,14 +599,64 @@ fn calc(pkg: &Package, import: &mut Import) -> Result<()> {
                     .checked_add(repeat(cell, "number-columns-repeated")?)
                     .filter(|&v| v <= MAX_COLS)
                     .ok_or_else(large)?;
-                if let Some(value) = calc_value(cell)? {
-                    let count = u64::from(rend - r) * u64::from(end - c);
+                let count = u64::from(rend - r) * u64::from(end - c);
+                let mut value = calc_value(cell)?;
+                let display = calc_display(cell, &mut value);
+                let expr = calc_formula(cell);
+                if expr.is_none() && attribute(cell, "formula").is_some() {
+                    if value.is_none() {
+                        missing = true;
+                    } else {
+                        cached = cached.saturating_add(count);
+                    }
+                }
+                if expr.is_some() || value.is_some() {
                     if count > (import.book.limits.max_cells - import.cells) as u64 {
                         return Err(large());
                     }
+                    if let Some((_, size)) = &expr {
+                        nodes_left = nodes_left
+                            .checked_sub(size.checked_mul(count as usize).ok_or_else(large)?)
+                            .ok_or_else(large)?;
+                    }
+                    let style = display.map(|(fmt, _)| {
+                        import.book.styles_changed = true;
+                        import.book.styles.intern(crate::style::CellStyle {
+                            num_fmt: fmt.into(),
+                            ..crate::style::CellStyle::base()
+                        })
+                    });
+                    let index = import.book.sheets.len() - 1;
                     for i in r..rend {
                         for j in c..end {
-                            import.put(i, j, value.clone())?;
+                            let at = CellRef::new(i, j);
+                            import.put(i, j, value.clone().unwrap_or(Value::Number(0.)))?;
+                            let sheet = &mut import.book.sheets[index];
+                            if let Some((_, width)) = display {
+                                if width > sheet.col_width(j) {
+                                    let info = sheet.cols.entry(j).or_default();
+                                    info.width = Some(width);
+                                    info.custom_width = true;
+                                }
+                            }
+                            let target = sheet.cell_mut(at).ok_or_else(damaged)?;
+                            target.style = style.unwrap_or_default();
+                            if let Some((base, _)) = &expr {
+                                let mut e = base.clone();
+                                offset_references(&mut e, i64::from(i - r), i64::from(j - c));
+                                let formula = Formula::from_expr(e);
+                                import.text = import
+                                    .text
+                                    .checked_add(formula.text.len())
+                                    .ok_or_else(large)?;
+                                if import.text > import.book.limits.max_string_bytes {
+                                    return Err(large());
+                                }
+                                target.formula = Some(Box::new(formula));
+                                if value.is_none() || i != r || j != c {
+                                    import.book.calc.needs_calc.push((index, at));
+                                }
+                            }
                         }
                     }
                 }
@@ -527,5 +665,17 @@ fn calc(pkg: &Package, import: &mut Import) -> Result<()> {
             r = rend;
         }
     }
+    if cached > 0 {
+        import.book.warnings.push(format!(
+            "{cached} unsupported formulas use stored results and will not update."
+        ));
+    }
+    if missing {
+        import
+            .book
+            .warnings
+            .push("Some unsupported formulas had no saved result. Their cells are blank.".into());
+    }
+    import.book.calc_missing();
     Ok(())
 }

@@ -55,7 +55,11 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval> {
     if let Some(result) = info::call(ev, name, args) {
         return Some(result);
     }
-    finance::call(ev, name, args)
+    finance::call(ev, name, args).or_else(|| lambda::named(ev, name, args))
+}
+
+pub(crate) fn valid_lambda(expr: &Expr) -> bool {
+    lambda::valid(expr)
 }
 
 /// Whether the engine knows a function (for showing unsupported formulas).

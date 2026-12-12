@@ -89,7 +89,7 @@ pub enum PasteWhat {
 /// One edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)> },
+    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)>, names: Vec<(usize, String)> },
     /// Type into a cell, as a person would (`=SUM(A1:A3)`, `12%`, `13/10/2026`).
     SetCell { sheet: usize, at: CellRef, input: String },
     /// Type a block of entries starting at a cell (pasted text).
@@ -373,7 +373,7 @@ impl Workbook {
     }
 
     pub fn apply(&mut self, op: Op) -> Result<EditResult, EditError> {
-        if let Op::FormatChart { sheet, index, title, colors } = op {
+        if let Op::FormatChart { sheet, index, title, colors, names } = op {
             let Some(chart) = self.sheets.get(sheet).and_then(|s| s.charts.get(index)) else {
                 return refuse("This chart is no longer on the sheet.");
             };
@@ -382,7 +382,7 @@ impl Workbook {
             };
             let xml = pkg.opc.read(&chart.part).map_err(|e| EditError(e.to_string()))?;
             let mut doc = pkg.opc.read_xml(&chart.part).map_err(|e| EditError(e.to_string()))?;
-            let updated = doc_opc::chart::edit_chart(&mut doc, &chart.part, title.as_deref(), &colors)
+            let updated = doc_opc::chart::edit_chart(&mut doc, &chart.part, title.as_deref(), &colors, &names)
                 .map_err(|e| EditError(e.into()))?;
             let before = Box::new(ChartState { xml, chart: chart.clone() });
             let after = Box::new(ChartState { xml: doc.to_bytes(), chart: updated });
@@ -560,10 +560,12 @@ impl Workbook {
             }
             Change::Meta(meta) => {
                 meta.swap(self, undo);
+                // The snapshot restores definitions and sheet order, but
+                // cached values and spill cells live in the current sheets.
                 EditResult {
-                    changed: Vec::new(),
+                    changed: self.recalc_all(),
                     structure: true,
-                    circular: Vec::new(),
+                    circular: self.calc.circular.clone(),
                 }
             }
         }
@@ -1291,12 +1293,36 @@ impl Workbook {
                 if !valid {
                     return refuse("Names start with a letter and use only letters, numbers, _ and periods.");
                 }
-                let text = refers_to.trim_start_matches('=');
-                if crate::formula::parse(text).is_err() {
-                    return refuse("That is not a valid reference or formula.");
+                if let Some(index) = sheet {
+                    self.check_sheet(index)?;
                 }
-                self.names.retain(|n| !(n.sheet == sheet && n.name.eq_ignore_ascii_case(&name)));
-                self.names.push(DefinedName::new(&name, sheet, text));
+                let text = refers_to.trim_start_matches('=');
+                let mut definition = DefinedName::new(&name, sheet, text);
+                let Some(expr) = &definition.expr else {
+                    return refuse("That is not a valid reference or formula.");
+                };
+                if let crate::formula::Expr::Call(f, _) = expr.as_ref() {
+                    if f == "LAMBDA" {
+                        let upper = name.to_ascii_uppercase();
+                        if crate::formula::functions::is_known(&upper)
+                            || matches!(upper.as_str(), "SINGLE" | "ANCHORARRAY" | "TRUE" | "FALSE" | "R" | "C")
+                            || name.chars().count() > 255
+                            || upper.starts_with("_XL")
+                        {
+                            return refuse("Choose a different function name. This name is reserved or too long.");
+                        }
+                        if !crate::formula::functions::valid_lambda(expr) {
+                            return refuse("Use distinct parameter names followed by a formula in LAMBDA.");
+                        }
+                    }
+                }
+                if let Some(previous) = self.names.iter_mut().find(|n| n.sheet == sheet && n.name.eq_ignore_ascii_case(&name)) {
+                    definition.extra = std::mem::take(&mut previous.extra);
+                    definition.hidden = previous.hidden;
+                    *previous = definition;
+                } else {
+                    self.names.push(definition);
+                }
                 Ok(())
             }
             Op::DeleteName { name, sheet } => {

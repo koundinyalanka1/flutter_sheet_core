@@ -9,15 +9,19 @@ The evaluator handles `LET`, `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`,
 100,000 cells within the workbook budget. Existing data blocks the spill.
 Edit the anchor cell to resize a result. Use `A1#` to reference a spill
 and `@` for implicit intersection. Inline `LAMBDA` works with `MAP`,
-`REDUCE`, `SCAN`, `BYROW`, `BYCOL` and `MAKEARRAY`. Named and recursive
-lambdas remain unsupported. Save writes XLSX array formula ranges.
+`REDUCE`, `SCAN`, `BYROW`, `BYCOL` and `MAKEARRAY`. Workbook and sheet
+names can define a `LAMBDA` for direct calls or use in these helpers.
+Set `defineName` with a name, an optional sheet index and a `refersTo`
+formula. Local definitions take precedence. Every cell evaluation allows
+up to 16 nested name evaluations and 8,192 total name evaluations within
+the expression and array limits. Save writes XLSX array formula ranges.
 Excel may treat these as fixed ranges.
 
 `SheetLayout.charts` supplies previews for worksheet drawings and chart
 sheets. Local single-row or single-column ranges use current values.
 Other sources keep the saved cache. Refresh the layout after editing
 source cells. Column, line and area combinations can use two value
-axes. Use `formatChart` to change a plain title and simple series colours.
+axes. Use `formatChart` to change plain titles, literal series names and simple series colours.
 Undo restores the prior XML. The engine leaves references and caches
 intact and copies unedited chart parts unchanged.
 
@@ -37,7 +41,7 @@ intact and copies unedited chart parts unchanged.
 | `xls` | Excel 97-2003 and WPS Spreadsheets (BIFF8 in an OLE2 file) read: values, shared strings, formulas decompiled to text (shared and array formulas, 3-D references, names), number formats, fonts, fills, borders, merges, sizes and frozen panes; saved as XLSX |
 | `vintage` | Reads supported local formulas, formats and sizes from Excel 5/95 and stored values from BIFF2–4 worksheets, WKS/WK1, DBF, SYLK and DIF. Skips deleted DBF records and leaves memo files alone. |
 | `doc_iwork` through `vintage/packaged` | Imports Apple Numbers XML and IWA workbooks as XLSX. Each table becomes a worksheet. Table names are shortened and disambiguated to fit Excel. Stored values include cached formula results. Text columns widen to fit labels up to a limit of 52 character widths. Wider tables may print across more pages. Dates, timestamps and durations stay numeric with standard XLSX formats and wider columns. Dates outside 1900–9999 and negative or very long durations use day counts with a warning. Original styling, charts and formula definitions are omitted. |
-| `vintage/packaged` | Imports stored worksheet values from binary Excel (XLSB) and OpenOffice Calc (SXC). Uses local package relationships only. XLSB retains supported local BIFF12 formulas, number formats and row and column sizes. Unsupported formulas use their last stored results. The new XLSX omits macros and charts. Unformatted dates may appear as numbers. |
+| `vintage/packaged` | Imports binary Excel (XLSB) and OpenOffice Calc (SXC). Calc keeps simple local expressions, shifts relative references in repeated cells and recognizes dates, durations and percentages. Uses local package relationships only. XLSB retains supported local BIFF12 formulas, number formats and row and column sizes. Unsupported formulas use their last stored results. The new XLSX omits macros and charts. Unformatted dates may appear as numbers. |
 | `csv` | CSV/TSV with encoding, delimiter and `sep=` detection; each field's text kept until edited |
 | `pdf` | Printing to PDF: pages down then across, fit-to-width for slightly wide sheets, fills, borders, alignment, wrapping, merged cells, overflowing text |
 
