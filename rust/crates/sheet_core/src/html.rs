@@ -143,7 +143,7 @@ pub fn read(bytes: &[u8], name: &str, date_order: DateOrder) -> Result<Workbook,
     Ok(wb)
 }
 
-fn clean_sheet_name(raw: &str) -> String {
+pub(crate) fn clean_sheet_name(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -158,7 +158,7 @@ fn clean_sheet_name(raw: &str) -> String {
     }
 }
 
-fn unique_sheet_name(wb: &Workbook, desired: &str) -> String {
+pub(crate) fn unique_sheet_name(wb: &Workbook, desired: &str) -> String {
     if wb.sheet_index(desired).is_none() {
         return desired.to_owned();
     }

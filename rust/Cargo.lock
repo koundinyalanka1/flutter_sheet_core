@@ -95,6 +95,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "doc_iwork"
+version = "0.1.0"
+dependencies = [
+ "doc_opc",
+ "doc_xml",
+ "flate2",
+]
+
+[[package]]
 name = "doc_layout"
 version = "0.1.0"
 dependencies = [
@@ -277,6 +286,7 @@ dependencies = [
  "doc_cfb",
  "doc_encoding",
  "doc_font",
+ "doc_iwork",
  "doc_layout",
  "doc_odf",
  "doc_opc",

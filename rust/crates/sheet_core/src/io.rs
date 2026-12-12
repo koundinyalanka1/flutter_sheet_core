@@ -79,7 +79,7 @@ impl Workbook {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if matches!(ext.as_str(), "sxc" | "xlsb") {
+        if matches!(ext.as_str(), "sxc" | "xlsb" | "numbers") {
             return crate::vintage::package(bytes, &ext, date_order);
         }
         if let Some(result) = crate::vintage::open(&bytes, &ext, date_order) {

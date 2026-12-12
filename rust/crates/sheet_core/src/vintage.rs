@@ -523,6 +523,44 @@ mod tests {
         );
     }
     #[test]
+    fn numbers_creates_separate_sheets_and_keeps_cached_values_in_place() {
+        let model = r#"<tabular-model name="Prices: USD"><grid numcols="3" numrows="8"><datasource>
+        <t ct="0"><ct s="=not_a_formula"/></t><f ct="258"><fo fs="=3*2"/><r><rn v="6"/></r></f>
+        <cb ct="254" v="1"/><d cell-date="0"/></datasource></grid></tabular-model>"#;
+        let package = |data: &str| {
+            let mut pkg = doc_opc::Package::empty();
+            pkg.set("index.xml",format!(r#"<document><workspace-array><workspace workspace-name="Home"><page-info>{data}</page-info></workspace></workspace-array>
+            <tabular-prototypes>{model}</tabular-prototypes></document>"#).into_bytes());
+            pkg.save().unwrap()
+        };
+        let mut book =
+            Workbook::open(package(&model.repeat(2)), "Prices.NUMBERS", DateOrder::Dmy).unwrap();
+        assert!(!book.writes_back());
+        assert_eq!(book.save_format(), Format::Xlsx);
+        let bytes = book.to_bytes(Format::Xlsx).unwrap();
+        let saved = Workbook::open(bytes, "copy.xlsx", DateOrder::Dmy).unwrap();
+        assert_eq!(saved.sheets.len(), 2);
+        assert_eq!(saved.sheets[0].name, "Home - Prices USD");
+        assert_eq!(saved.sheets[1].name, "Home - Prices USD (2)");
+        for sheet in &saved.sheets {
+            let value = |r, c| sheet.cell(CellRef::new(r, c)).unwrap().value.clone();
+            assert_eq!(value(0, 0), Value::text("=not_a_formula"));
+            assert_eq!(value(1, 2), Value::Number(6.));
+            assert_eq!(value(2, 0), Value::Bool(true));
+            assert_eq!(value(2, 1), Value::Number(36892.));
+        }
+        for data in [
+            "".into(),
+            model.replace("258", "0"),
+            model.replace("258", "4294967295"),
+            model.replace("258", "3"),
+            model.replace("v=\"6\"", "v=\"NaN\""),
+        ] {
+            assert!(Workbook::open(package(&data), "wrong.numbers", DateOrder::Dmy).is_err());
+        }
+    }
+
+    #[test]
     fn old_calc_repeated_values_and_limits() {
         fn package(rows: u32) -> Vec<u8> {
             let mut pkg = doc_opc::Package::empty();

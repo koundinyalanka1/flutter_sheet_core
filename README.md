@@ -18,6 +18,7 @@ scratch in Rust, with a Dart API over `dart:ffi`.
 | `ods` | ODS read and in-place write: unchanged tables kept verbatim, OpenFormula translated both ways, comments, validations and conditional formats kept |
 | `xls` | Excel 97-2003 and WPS Spreadsheets (BIFF8 in an OLE2 file) read: values, shared strings, formulas decompiled to text (shared and array formulas, 3-D references, names), number formats, fonts, fills, borders, merges, sizes and frozen panes; saved as XLSX |
 | `vintage` | Reads stored values from BIFF2–4 worksheets, Excel 5/95 workbooks, WKS/WK1, DBF, SYLK and DIF. Skips deleted DBF records and leaves memo files alone. |
+| `doc_iwork` through `vintage/packaged` | Imports Apple Numbers XML and IWA workbooks as XLSX. Each table becomes a worksheet. Table names are shortened and disambiguated to fit Excel. Stored values include cached formula results. Dates and durations become serial numbers. Charts, formatting and formula definitions are omitted. |
 | `vintage/packaged` | Imports stored worksheet values from binary Excel (XLSB) and OpenOffice Calc (SXC). Uses local package relationships only. The new XLSX omits styling, macros, charts and formulas. Dates may appear as numbers. |
 | `csv` | CSV/TSV with encoding, delimiter and `sep=` detection; each field's text kept until edited |
 | `pdf` | Printing to PDF: pages down then across, fit-to-width for slightly wide sheets, fills, borders, alignment, wrapping, merged cells, overflowing text |

@@ -24,6 +24,9 @@ pub fn package(bytes: Vec<u8>, ext: &str, order: DateOrder) -> Result<Workbook> 
     if !pkg.duplicate_parts().is_empty() {
         return Err(damaged());
     }
+    if ext == "numbers" {
+        return numbers(&pkg, order);
+    }
     let mut import = Import::new(order, if ext == "sxc" { "sxc" } else { "xlsb" });
     import.book.sheets.clear();
     if ext == "sxc" {
@@ -34,6 +37,41 @@ pub fn package(bytes: Vec<u8>, ext: &str, order: DateOrder) -> Result<Workbook> 
     // A valid binary workbook may contain only named, empty worksheets.
     if ext == "xlsb" && !import.book.sheets.is_empty() {
         return Ok(import.book);
+    }
+    import.finish()
+}
+
+fn numbers(pkg: &Package, order: DateOrder) -> Result<Workbook> {
+    use crate::html::{clean_sheet_name, unique_sheet_name};
+    use doc_iwork::{CellValue, Error};
+    let tables = doc_iwork::workbook(pkg).map_err(|e| match e {
+        Error::Limit => large(),
+        Error::Unsupported => SheetError::Unsupported(
+            "No supported Numbers table values were found. Check the original package for a preview.".into(),
+        ),
+        Error::Invalid => damaged(),
+    })?;
+    let mut import = Import::new(order, "numbers");
+    import.book.sheets.clear();
+    import.book.warnings.push(
+        "Each table becomes a worksheet. Dates and durations may appear as numbers. Saved formula results may be out of date. Charts, controls and unsupported cells are omitted.".into(),
+    );
+    for table in tables {
+        let label = if table.sheet.is_empty() || table.name == table.sheet {
+            table.name
+        } else {
+            format!("{} - {}", table.sheet, table.name)
+        };
+        let name = unique_sheet_name(&import.book, &clean_sheet_name(&label));
+        import.sheet(name, 0)?;
+        for (r, c, cell) in table.cells {
+            let value = match cell {
+                CellValue::Number(n) => Value::Number(n),
+                CellValue::Bool(b) => Value::Bool(b),
+                CellValue::Text(t) => Value::text(t),
+            };
+            import.put(r, c, value)?;
+        }
     }
     import.finish()
 }
