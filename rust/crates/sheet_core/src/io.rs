@@ -149,8 +149,21 @@ impl Workbook {
         match format {
             Format::Xlsx | Format::Xlsm => crate::xlsx::write(self, format),
             Format::Ods => crate::ods::write(self),
-            Format::Csv => Ok(crate::csv::write(self, Some(self.csv_delimiter(','))).0),
-            Format::Tsv => Ok(crate::csv::write(self, Some('\t')).0),
+            Format::Csv | Format::Tsv => {
+                if matches!(&self.source, Source::Csv(f) if f.incomplete) {
+                    return Err(SheetError::Unsupported(
+                        "Some records or characters could not be read. Save a separate XLSX copy instead.".into(),
+                    ));
+                }
+                let delimiter = if format == Format::Tsv { '\t' } else { self.csv_delimiter(',') };
+                let (bytes, lost) = crate::csv::write(self, Some(delimiter));
+                if lost != 0 {
+                    return Err(SheetError::Unsupported(format!(
+                        "{lost} characters cannot be saved in this encoding. Save an XLSX copy instead."
+                    )));
+                }
+                Ok(bytes)
+            }
         }
     }
 

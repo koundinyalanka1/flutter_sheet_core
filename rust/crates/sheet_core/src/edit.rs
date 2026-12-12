@@ -1312,6 +1312,31 @@ impl Workbook {
         let target_name = self.sheets[sheet].name.clone();
         // Move the cells.
         let s = &mut self.sheets[sheet];
+        let widths = &mut s.csv_widths;
+        if !widths.is_empty() {
+            if rows && (at as usize) < widths.len() {
+                let start = at as usize;
+                if insert {
+                    if widths.len() + count as usize > MAX_ROWS as usize {
+                        return refuse("There isn't room for the empty records at the end of the file.");
+                    }
+                    let width = widths[start];
+                    widths.splice(start..start, std::iter::repeat_n(width, count as usize));
+                } else {
+                    widths.drain(start..widths.len().min(start + count as usize));
+                }
+            } else if !rows {
+                if insert && widths.iter().any(|&w| u32::from(w) > at && u32::from(w) + count > MAX_COLS) {
+                    return refuse("There isn't room for the empty fields at the end of the file.");
+                }
+                for width in widths {
+                    let old = u32::from(*width);
+                    if at < old {
+                        *width = if insert { old + count } else { old.saturating_sub(count).max(at).max(1) } as u16;
+                    }
+                }
+            }
+        }
         let old = std::mem::take(&mut s.cells);
         for (r, row) in old {
             for (c, cell) in row {

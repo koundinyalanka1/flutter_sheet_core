@@ -13,7 +13,9 @@ use doc_encoding::{decode_detected, Encoding};
 use crate::input::parse_date_time;
 use crate::model::{Cell, CellExtra, Format, Sheet, Source, Workbook};
 use crate::numfmt::DateOrder;
-use crate::refs::{CellRef, MAX_COLS, MAX_ROWS};
+use crate::refs::{MAX_COLS, MAX_ROWS};
+#[cfg(test)]
+use crate::refs::CellRef;
 use crate::style::CellStyle;
 use crate::value::{parse_number, Value};
 
@@ -27,6 +29,7 @@ pub struct CsvFormat {
     pub trailing_newline: bool,
     /// The file began with Excel's `sep=;` line.
     pub sep_line: bool,
+    pub incomplete: bool,
 }
 
 impl Default for CsvFormat {
@@ -38,6 +41,7 @@ impl Default for CsvFormat {
             line_ending: "\r\n",
             trailing_newline: true,
             sep_line: false,
+            incomplete: false,
         }
     }
 }
@@ -176,7 +180,8 @@ pub fn read(bytes: &[u8], name: &str, tsv: bool, date_order: DateOrder) -> Resul
             if !matches!(d, '\r' | '\n') {
                 delimiter = d;
                 sep_line = true;
-                text = rest[d.len_utf8()..].trim_start_matches(['\r', '\n']);
+                let body = &rest[d.len_utf8()..];
+                text = body.strip_prefix("\r\n").or_else(|| body.strip_prefix(['\r', '\n'])).unwrap_or(body);
             }
         }
     }
@@ -215,6 +220,8 @@ pub fn read(bytes: &[u8], name: &str, tsv: bool, date_order: DateOrder) -> Resul
             too_wide = true;
             return Ok(true);
         }
+        if c == 0 { sheet.csv_widths.push(0); }
+        sheet.csv_widths[r] = (c + 1) as u16;
         if field.is_empty() {
             return Ok(true);
         }
@@ -260,6 +267,7 @@ pub fn read(bytes: &[u8], name: &str, tsv: bool, date_order: DateOrder) -> Resul
         line_ending,
         trailing_newline,
         sep_line,
+        incomplete: too_wide || too_long || decoded.errors > 0,
     });
     Ok(wb)
 }
@@ -311,24 +319,22 @@ pub fn write(wb: &Workbook, delimiter: Option<char>) -> (Vec<u8>, usize) {
         out.push(delimiter);
         out.push_str(format.line_ending);
     }
-    if let Some(used) = sheet.used_range() {
-        for r in 0..=used.end.row {
-            let mut fields: Vec<String> = Vec::new();
-            for c in 0..=used.end.col {
-                let text = match sheet.cell(CellRef::new(r, c)) {
-                    None => String::new(),
-                    Some(cell) => field_text(wb, cell),
-                };
-                fields.push(text);
+    let rows = sheet.csv_widths.len().max(sheet.cells.keys().next_back().map_or(0, |r| *r as usize + 1));
+    for r in 0..rows {
+        let row = sheet.cells.get(&(r as u32));
+        let original = sheet.csv_widths.get(r).copied().unwrap_or(0) as u32;
+        let columns = original.max(row.and_then(|v| v.keys().next_back()).map_or(0, |c| c + 1));
+        for c in 0..columns {
+            if c != 0 { out.push(delimiter); }
+            if let Some(cell) = row.and_then(|v| v.get(&c)) {
+                out.push_str(&quote(&field_text(wb, cell), delimiter));
             }
-            while fields.last().is_some_and(String::is_empty) && fields.len() > 1 {
-                fields.pop();
-            }
-            let line: Vec<String> = fields.iter().map(|f| quote(f, delimiter)).collect();
-            out.push_str(&line.join(&delimiter.to_string()));
-            if r < used.end.row || format.trailing_newline {
-                out.push_str(format.line_ending);
-            }
+        }
+        if r + 1 < rows || format.trailing_newline {
+            out.push_str(format.line_ending);
+        } else if columns <= 1 && row.is_none() {
+            // Preserve a final, empty record even without a terminator.
+            out.push_str("\"\"");
         }
     }
     let encoded = format.encoding.encode(&out);

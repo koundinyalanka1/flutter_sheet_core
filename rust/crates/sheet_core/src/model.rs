@@ -223,6 +223,9 @@ pub struct Sheet {
     pub state: SheetState,
     /// Cells by row, then column (both 0-based).
     pub cells: BTreeMap<u32, BTreeMap<u32, Cell>>,
+    /// Physical fields per delimited record. Empty fields have no Cell.
+    /// Stored on the sheet so structural undo/redo restores them too.
+    pub(crate) csv_widths: Vec<u16>,
     pub cols: BTreeMap<u32, ColInfo>,
     pub rows: BTreeMap<u32, RowInfo>,
     pub merges: Vec<Range>,

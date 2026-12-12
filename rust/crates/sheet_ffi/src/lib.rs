@@ -649,6 +649,12 @@ pub unsafe extern "C" fn sheet_save(handle: i64, path: *const c_char, format: *c
         let path = str_arg(path, "path")?;
         let format = format_arg(str_arg(format, "format")?)?;
         BOOKS.with(handle, |wb| {
+            // Only an explicit writeCopy export may select a single sheet.
+            if matches!(format, Format::Csv | Format::Tsv) && wb.sheets.len() != 1 {
+                return Err(FfiError::unsupported(
+                    "CSV and TSV hold only one sheet. Save the workbook as XLSX or export a single sheet.",
+                ));
+            }
             let mut warnings = save_warnings(wb, format);
             let bytes = wb.to_bytes(format).map_err(sheet_error)?;
             // The file is replaced only once the new bytes read back.
@@ -940,6 +946,13 @@ mod tests {
         let f = c("SUM(A1:A2)");
         let v: Json = serde_json::from_str(&take(unsafe { sheet_evaluate_json(h2, 0, 5, 5, f.as_ptr()) })).unwrap();
         assert_eq!(v["value"], json!(36.0));
+        let add = c(r#"{"op":"addSheet","name":"New"}"#);
+        take(unsafe { sheet_apply(h2, add.as_ptr()) });
+        for format in ["csv", "tsv"] {
+            assert!(unsafe { sheet_save(h2, pc.as_ptr(), c(format).as_ptr()) }.is_null());
+            assert!(doc_ffi::last_error().contains("only one sheet"));
+            assert_eq!(std::fs::read_to_string(&csv).unwrap(), "12\r\n24\r\n");
+        }
         assert_eq!(sheet_close(h2), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }

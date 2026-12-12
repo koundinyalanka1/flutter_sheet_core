@@ -579,3 +579,32 @@ fn saves_are_checked_before_they_replace_the_file() {
     }
     assert!(Workbook::check_saved(Format::Csv, b"a,b\n").is_ok());
 }
+
+#[test]
+fn delimited_records_keep_empty_fields_through_edits_and_undo() {
+    for (format, name, sep) in [(Format::Csv, "a.csv", ","), (Format::Tsv, "a.tsv", "\t")] {
+        let bytes = |text: &str| text.replace(',', sep).into_bytes();
+        let original = bytes("id,name,dept\n1,Alice,\n2,,\n,,");
+        let mut wb = Workbook::open(original, name, DateOrder::Dmy).unwrap();
+        set(&mut wb, 0, "B2", "Anne");
+        let edited = bytes("id,name,dept\n1,Anne,\n2,,\n,,");
+        assert_eq!(wb.to_bytes(format).unwrap(), edited);
+        wb.apply(Op::DeleteRows { sheet: 0, at: 1, count: 1 }).unwrap();
+        assert_eq!(wb.to_bytes(format).unwrap(), bytes("id,name,dept\n2,,\n,,"));
+        wb.undo().unwrap();
+        wb.apply(Op::InsertCols { sheet: 0, at: 1, count: 1 }).unwrap();
+        assert_eq!(wb.to_bytes(format).unwrap(), bytes("id,,name,dept\n1,,Anne,\n2,,,\n,,,"));
+        wb.undo().unwrap();
+        assert_eq!(wb.to_bytes(format).unwrap(), edited);
+    }
+}
+
+#[test]
+fn legacy_csv_refuses_lossy_save_and_permits_xlsx_copy() {
+    let mut wb = Workbook::open(b"id,name\n1,caf\xe9\n2,No\xebl\n".to_vec(), "a.csv", DateOrder::Dmy).unwrap();
+    set(&mut wb, 0, "B3", "東京");
+    assert!(wb.to_bytes(Format::Csv).is_err());
+    let copy = wb.to_bytes(Format::Xlsx).unwrap();
+    let reopened = Workbook::open(copy, "a.xlsx", DateOrder::Dmy).unwrap();
+    assert_eq!(val(&reopened, 0, "B3"), Value::text("東京"));
+}
