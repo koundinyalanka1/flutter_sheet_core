@@ -94,6 +94,10 @@ impl Parser {
         }
         self.skip_spaces();
         let mut lhs = match self.peek() {
+            Some('@') => {
+                self.pos += 1;
+                Expr::Call("SINGLE".into(), vec![self.expr(9, comma_is_union)?])
+            }
             Some('-') | Some('+') => {
                 let op = if self.peek() == Some('-') { UnaryOp::Neg } else { UnaryOp::Plus };
                 self.pos += 1;
@@ -106,6 +110,11 @@ impl Parser {
         loop {
             let spaced = self.skip_spaces();
             let Some(c) = self.peek() else { break };
+            if c == '#' && !spaced && matches!(lhs, Expr::Ref(_) | Expr::Name(_)) {
+                self.pos += 1;
+                lhs = Expr::Call("ANCHORARRAY".into(), vec![lhs]);
+                continue;
+            }
             if c == '%' {
                 if 6 < min_prec {
                     break;

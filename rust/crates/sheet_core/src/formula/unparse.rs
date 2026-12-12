@@ -212,7 +212,9 @@ fn write(expr: &Expr, out: &mut String, mode: Mode) {
     enum Part<'a> {
         Expr(&'a Expr),
         Text(&'a str),
+        EndLambda(usize),
     }
+    let mut parameters: Vec<&str> = Vec::new();
     let ooxml = mode == Mode::Ooxml;
     let odf = mode == Mode::Odf;
     let symbol = |op: super::ast::BinaryOp| match (odf, op) {
@@ -224,6 +226,10 @@ fn write(expr: &Expr, out: &mut String, mode: Mode) {
     while let Some(part) = pending.pop() {
         let expr = match part {
             Part::Expr(e) => e,
+            Part::EndLambda(n) => {
+                parameters.truncate(n);
+                continue;
+            }
             Part::Text(s) => {
                 out.push_str(s);
                 continue;
@@ -241,6 +247,12 @@ fn write(expr: &Expr, out: &mut String, mode: Mode) {
             Expr::Error(e) => out.push_str(e.as_str()),
             Expr::Ref(r) if odf => out.push_str(&odf_reference_text(r)),
             Expr::Ref(r) => out.push_str(&reference_text(r)),
+            Expr::Name(n) if ooxml && parameters.iter().any(|p|p.eq_ignore_ascii_case(n)) => {
+                if !n.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("_xlpm.")) {
+                    out.push_str("_xlpm.");
+                }
+                out.push_str(n);
+            }
             Expr::Name(n) | Expr::Structured(n) => out.push_str(n),
             Expr::Unary(op, e) => {
                 out.push(if *op == UnaryOp::Neg { '-' } else { '+' });
@@ -263,6 +275,24 @@ fn write(expr: &Expr, out: &mut String, mode: Mode) {
                 pending.push(Part::Expr(e));
             }
             Expr::Call(name, args) => {
+                if !ooxml && !odf && args.len() == 1 {
+                    if name == "ANCHORARRAY" && matches!(args[0], Expr::Ref(_) | Expr::Name(_)) {
+                        pending.push(Part::Text("#"));
+                        pending.push(Part::Expr(&args[0]));
+                        continue;
+                    }
+                    if name == "SINGLE" && matches!(args[0], Expr::Ref(_) | Expr::Name(_) | Expr::Call(..)) {
+                        out.push('@');
+                        pending.push(Part::Expr(&args[0]));
+                        continue;
+                    }
+                }
+                if ooxml && name == "LAMBDA" {
+                    pending.push(Part::EndLambda(parameters.len()));
+                    for arg in args.iter().take(args.len().saturating_sub(1)) {
+                        if let Expr::Name(n) = arg {parameters.push(n);}
+                    }
+                }
                 if ooxml {
                     out.push_str(ooxml_prefix(name));
                 }

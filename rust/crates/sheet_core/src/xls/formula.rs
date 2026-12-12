@@ -87,10 +87,27 @@ pub(crate) fn biff5(record: &[u8], enc: doc_encoding::Encoding) -> Option<String
         return None;
     }
     let names = Names { sheets: &[], xti: &[], defined: &[], external: &|_, _| None };
-    decode(record.get(22..22 + size)?, CellRef::new(0, 0), false, &names, Some(enc))
+    decode(record.get(22..22 + size)?, CellRef::new(0, 0), false, &names, Some(Local::Biff5(enc)))
 }
 
-fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Option<doc_encoding::Encoding>) -> Option<String> {
+#[derive(Clone, Copy)]
+enum Local {
+    Biff5(doc_encoding::Encoding),
+    Binary,
+}
+
+/// A BIFF12 CellParsedFormula begins with a four-byte token count.
+/// Refuse shared, external, array and macro tokens rather than guessing.
+pub(crate) fn binary(parsed: &[u8]) -> Option<String> {
+    let size = u32::from_le_bytes(parsed.get(..4)?.try_into().ok()?) as usize;
+    if !(1..=4096).contains(&size) || parsed.get(4+size..8+size)? != [0;4] {
+        return None;
+    }
+    let names = Names { sheets: &[], xti: &[], defined: &[], external: &|_, _| None };
+    decode(parsed.get(4..4+size)?, CellRef::new(0,0), false, &names, Some(Local::Binary))
+}
+
+fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Option<Local>) -> Option<String> {
     let mut stack: Vec<String> = Vec::new();
     let mut i = 0;
     let b = rgce;
@@ -99,27 +116,50 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
         let t = b[i];
         i += 1;
         let ptg = if t & 0x60 != 0 { (t & 0x1F) | 0x20 } else { t };
-        if let Some(enc) = legacy {
+        if let Some(format) = legacy {
             if t >= 0x80 || !matches!(ptg, 0x03..=0x0e | 0x12..=0x17 | 0x19 | 0x1c..=0x1f | 0x21 | 0x22 | 0x24 | 0x25) {
                 return None;
             }
             if ptg == 0x17 {
-                let count = *b.get(i)? as usize;
-                let text = enc.decode(b.get(i + 1..i + 1 + count)?).text;
+                let text = match format {
+                    Local::Biff5(enc) => {
+                        let count = *b.get(i)? as usize;
+                        let value = enc.decode(b.get(i+1..i+1+count)?).text;
+                        i += 1+count;
+                        value
+                    }
+                    Local::Binary => {
+                        let count = u16_at(b,i)? as usize;
+                        let chars = b.get(i+2..i+2+count*2)?.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]]));
+                        let value = char::decode_utf16(chars).collect::<Result<String,_>>().ok()?;
+                        i += 2+count*2;
+                        value
+                    }
+                };
                 stack.push(format!("\"{}\"", text.replace('"', "\"\"")));
-                i += 1 + count;
                 continue;
             }
             if matches!(ptg, 0x24 | 0x25) {
                 let count = if ptg == 0x24 { 1 } else { 2 };
                 let mut parts = Vec::with_capacity(count);
                 for n in 0..count {
-                    let row = u16_at(b, i + 2 * n)?;
-                    let col = *b.get(i + 2 * count + n)? as u16;
-                    parts.push(cell((row & 0x3fff) as i64, col | (row & 0xc000), None)?);
+                    let (row, col) = match format {
+                        Local::Biff5(_) => {
+                            let row = u16_at(b,i+2*n)?;
+                            let col = *b.get(i+2*count+n)? as u16;
+                            ((row & 0x3fff) as u32, col | (row & 0xc000))
+                        }
+                        Local::Binary => {
+                            let at = i+4*n;
+                            let row = u32::from_le_bytes(b.get(at..at+4)?.try_into().ok()?);
+                            if row >= crate::refs::MAX_ROWS { return None; }
+                            (row,u16_at(b,i+4*count+2*n)?)
+                        }
+                    };
+                    parts.push(cell(row as i64,col,None)?);
                 }
                 stack.push(parts.join(":"));
-                i += 3 * count;
+                i += if matches!(format, Local::Binary) { 6*count } else { 3*count };
                 continue;
             }
         }
@@ -214,6 +254,7 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
             0x1F => {
                 let v = f64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?);
                 i += 8;
+                if !v.is_finite() {return None;}
                 stack.push(crate::value::number_to_text(v));
             }
             0x20 => {

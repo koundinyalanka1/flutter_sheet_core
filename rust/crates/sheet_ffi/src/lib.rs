@@ -273,9 +273,10 @@ pub extern "C" fn sheet_layout_json(handle: i64, sheet: i64) -> *mut c_char {
                 .collect();
             let charts = wb.chart_views(sh).iter().map(|c| json!({
                 "kind": c.kind, "title": c.title, "labels": c.labels, "grouping": c.grouping,
-                "truncated": c.truncated,
+                "truncated": c.truncated, "editableTitle": c.editable_title,
                 "series": c.series.iter().map(|s| json!({
                     "name": s.name, "color": s.color, "values": s.values, "x": s.x,
+                    "kind": s.kind, "secondary": s.secondary,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>();
             to_json(&json!({"charts": charts, "cols": cols, "rows": rows, "merges": sh.merges.iter().map(|m| range_json(*m)).collect::<Vec<_>>()}))
@@ -344,7 +345,8 @@ pub extern "C" fn sheet_cell_json(handle: i64, sheet: i64, row: i64, col: i64) -
             let at = CellRef::new(row.max(0) as u32, col.max(0) as u32);
             let cell = wb.sheets[s].cell(at).cloned().unwrap_or_default();
             let shown = sheet_core::display::shown(wb, &cell);
-            let array = cell.formula.as_ref().is_some_and(|f| f.array.is_some_and(|a| a.cell_count() > 1)) || cell.array_member().is_some();
+            let array = cell.array_member().is_some() || (cell.spill_range().is_none()
+                && cell.formula.as_ref().is_some_and(|f| f.array.is_some_and(|a| a.cell_count() > 1)));
             to_json(&json!({
                 "edit": sheet_core::display::edit_text(wb, &cell),
                 "text": shown.text,
@@ -452,6 +454,7 @@ fn range(r: RangeJson) -> Range {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum OpJson {
+    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)> },
     Set { sheet: usize, row: u32, col: u32, input: String },
     SetBlock { sheet: usize, row: u32, col: u32, rows: Vec<Vec<String>> },
     Clear { sheet: usize, ranges: Vec<RangeJson>, #[serde(default)] what: Option<String> },
@@ -503,6 +506,7 @@ enum OpJson {
 impl OpJson {
     fn into_op(self) -> Op {
         match self {
+            OpJson::FormatChart { sheet, index, title, colors } => Op::FormatChart { sheet, index, title, colors },
             OpJson::Set { sheet, row, col, input } => Op::SetCell { sheet, at: CellRef::new(row, col), input },
             OpJson::SetBlock { sheet, row, col, rows } => Op::SetCells { sheet, at: CellRef::new(row, col), rows },
             OpJson::Clear { sheet, ranges, what } => Op::Clear {

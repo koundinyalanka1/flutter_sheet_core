@@ -152,6 +152,7 @@ impl Expr {
     pub(crate) fn spills(&self) -> bool {
         let Expr::Call(name, args) = self else { return false };
         match name.as_str() {
+            "ANCHORARRAY" | "MAP" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" |
             "SORTBY" | "VSTACK" | "HSTACK" | "SEQUENCE" | "SORT" | "UNIQUE" | "FILTER" | "TAKE" | "DROP"
             | "CHOOSECOLS" | "CHOOSEROWS" | "TOCOL" | "TOROW" => true,
             "LET" => args.last().is_some_and(|last| last.spills() ||

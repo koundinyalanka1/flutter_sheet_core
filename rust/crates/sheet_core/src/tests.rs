@@ -660,3 +660,28 @@ fn modern_spills_resize_block_and_undo_without_overwriting_cells() {
     wb.undo().unwrap();
     assert_eq!(val(&wb, 0, "C4"), Value::Number(8.));
 }
+
+#[test]
+fn lambda_results_and_spill_references_follow_resizing_and_save() {
+    let mut wb = Workbook::blank(DateOrder::Dmy);
+    set(&mut wb,0,"A1","3");
+    set(&mut wb,0,"B1","=MAP(SEQUENCE(A1),LAMBDA(item,item*item))");
+    set(&mut wb,0,"C1","=SUM(B1#)");
+    set(&mut wb,0,"D2","=@B1#");
+    set(&mut wb,0,"E1","=B1#");
+    assert_eq!(val(&wb,0,"C1"),Value::Number(14.));
+    assert_eq!(val(&wb,0,"D2"),Value::Number(4.));
+    assert_eq!(val(&wb,0,"E3"),Value::Number(9.));
+    let bytes=wb.to_bytes(Format::Xlsx).unwrap();
+    let pkg=doc_opc::Package::open(bytes.clone()).unwrap();
+    let xml=pkg.read_text("xl/worksheets/sheet1.xml").unwrap();
+    assert!(xml.contains("_xlfn.LAMBDA(_xlpm.item,_xlpm.item*_xlpm.item)"));
+    assert!(xml.contains("_xlfn.SINGLE(_xlfn.ANCHORARRAY(B1))"));
+    let mut wb=Workbook::open(bytes,"lambda.xlsx",DateOrder::Dmy).unwrap();
+    set(&mut wb,0,"A1","4");
+    assert_eq!(val(&wb,0,"C1"),Value::Number(30.));
+    assert_eq!(val(&wb,0,"E4"),Value::Number(16.));
+    set(&mut wb,0,"A1","2");
+    assert_eq!(val(&wb,0,"C1"),Value::Number(5.));
+    assert_eq!(val(&wb,0,"E4"),Value::Empty);
+}

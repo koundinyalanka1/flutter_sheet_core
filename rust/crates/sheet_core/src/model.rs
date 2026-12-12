@@ -159,7 +159,7 @@ impl Cell {
         self.value.is_empty() && self.formula.is_none() && self.style == 0 && self.extra.is_none()
     }
 
-    pub(crate) fn spill_range(&self) -> Option<Range> {
+    pub fn spill_range(&self) -> Option<Range> {
         let f = self.formula.as_ref()?;
         f.expr.as_ref()?.spills().then_some(f.array).flatten()
     }

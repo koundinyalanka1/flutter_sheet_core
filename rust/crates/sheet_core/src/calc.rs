@@ -639,6 +639,9 @@ impl<'w> Calc<'w> {
 }
 
 impl Grid for Calc<'_> {
+    fn spill_range(&self, sheet: usize, at: CellRef) -> Option<Range> {
+        self.wb.sheets.get(sheet)?.cell(at)?.spill_range()
+    }
     fn value(&mut self, sheet: usize, cell: CellRef) -> Value {
         let Some(c) = self.wb.sheets.get(sheet).and_then(|s| s.cell(cell)) else {
             return Value::Empty;

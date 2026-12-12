@@ -682,3 +682,20 @@ fn modern_array_operations() {
         ("SEQUENCE(1048576,16384)", e(CellError::Num)),
     ]);
 }
+
+#[test]
+fn inline_lambda_helpers_have_independent_scopes() {
+    check(&mut sample(), &[
+        ("SUM(MAP(B2:B5,C2:C5,LAMBDA(qty,price,qty*price)))", n(150.)),
+        ("SUM(BYROW(SEQUENCE(3,2),LAMBDA(row,SUM(row))))", n(21.)),
+        ("INDEX(BYCOL(SEQUENCE(3,2),LAMBDA(col,MAX(col))),1,2)", n(6.)),
+        ("REDUCE(1,SEQUENCE(4),LAMBDA(acc,v,acc*v))", n(24.)),
+        ("INDEX(SCAN(0,SEQUENCE(4),LAMBDA(acc,v,acc+v)),3)", n(6.)),
+        ("SUM(MAKEARRAY(2,3,LAMBDA(i,j,i*j)))", n(18.)),
+        ("LET(x,5,SUM(MAP(SEQUENCE(3),LAMBDA(x,x+1)))+x)", n(14.)),
+        ("SUM(_xlfn.MAP(B2:B5,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)))", n(130.)),
+        ("MAP(A2:A6,LAMBDA(x,x,x))", e(CellError::Value)),
+        ("MAKEARRAY(1048576,16384,LAMBDA(i,j,0))", e(CellError::Num)),
+        ("MAP(A2:A4,B2:B5,LAMBDA(x,y,x+y))", e(CellError::Value)),
+    ]);
+}

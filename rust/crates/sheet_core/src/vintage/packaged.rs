@@ -1,5 +1,5 @@
-//! Stored values from Excel Binary Workbooks and early OpenOffice Calc.
-//! Rebuild a clean workbook so binary formulas, macros, external targets and
+//! Local Excel Binary Workbook formulas and stored values from early OpenOffice Calc.
+//! Rebuild a clean workbook so unsupported tokens, macros, external targets and
 //! unrelated package parts never enter the new spreadsheet.
 use super::*;
 use doc_opc::{rel, Package, PackageLimits};
@@ -249,7 +249,8 @@ fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
     let mut styles = Vec::new();
     let mut column_budget = 65536usize;
     import.book.warnings.clear();
-    import.book.warnings.push("XLSB imports stored results, number formats and row and column sizes. Formulas, charts and macros are omitted. Save a new XLSX copy.".into());
+    import.book.warnings.push("XLSB keeps supported local formulas, number formats and row and column sizes. Charts and macros are omitted. Save a new XLSX copy.".into());
+    let mut cached = 0usize;
     let book = pkg.read(&main)?;
     let mut stream = book.as_slice();
     if next(&mut stream)?.0 != 0x83 {
@@ -282,10 +283,16 @@ fn binary(pkg: &Package, import: &mut Import) -> Result<()> {
                     import,
                     &styles,
                     &mut column_budget,
+                    &mut cached,
                 )?;
             }
             _ => {}
         }
+    }
+    if cached != 0 {
+        import.book.warnings.push(format!(
+            "{cached} unsupported formulas use their stored results and will not update."
+        ));
     }
     Ok(())
 }
@@ -296,6 +303,7 @@ fn worksheet(
     import: &mut Import,
     styles: &[u32],
     column_budget: &mut usize,
+    cached: &mut usize,
 ) -> Result<()> {
     if next(&mut stream)?.0 != 0x81 {
         return Err(damaged());
@@ -379,6 +387,33 @@ fn worksheet(
                     _ => continue,
                 };
                 import.put(r, c, value)?;
+                if (8..=11).contains(&kind) {
+                    // Cached result, two formula flag bytes, then CellParsedFormula.
+                    let end = match kind {
+                        8 => at + 4 + 2 * dword(b, at)? as usize,
+                        9 => at + 8,
+                        _ => at + 1,
+                    };
+                    let parsed = b
+                        .get(end + 2..)
+                        .and_then(crate::xls::formula::binary)
+                        .map(|text| crate::model::Formula::new(&text))
+                        .filter(|f| f.expr.is_some());
+                    if let Some(formula) = parsed {
+                        import.text = import
+                            .text
+                            .checked_add(formula.text.len())
+                            .ok_or_else(large)?;
+                        if import.text > import.book.limits.max_string_bytes {
+                            return Err(large());
+                        }
+                        let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
+                        let cell = sheet.cell_mut(CellRef::new(r, c)).ok_or_else(damaged)?;
+                        cell.formula = Some(Box::new(formula));
+                    } else {
+                        *cached += 1;
+                    }
+                }
                 let style = (dword(b, at - 4)? & 0xffffff) as usize;
                 if let Some(&id) = styles.get(style) {
                     let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;

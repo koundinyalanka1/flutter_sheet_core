@@ -89,6 +89,7 @@ pub enum PasteWhat {
 /// One edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
+    FormatChart { sheet: usize, index: usize, title: Option<String>, colors: Vec<(usize,u32)> },
     /// Type into a cell, as a person would (`=SUM(A1:A3)`, `12%`, `13/10/2026`).
     SetCell { sheet: usize, at: CellRef, input: String },
     /// Type a block of entries starting at a cell (pasted text).
@@ -242,7 +243,14 @@ impl Meta {
 type CellChange = (CellRef, Option<Cell>, Option<Cell>);
 
 #[derive(Clone, Debug)]
+pub(crate) struct ChartState {
+    xml: Vec<u8>,
+    chart: doc_opc::chart::Chart,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
+    Chart { before: Box<ChartState>, after: Box<ChartState> },
     Cells {
         sheet: usize,
         cells: Vec<CellChange>,
@@ -258,6 +266,7 @@ pub(crate) enum Change {
 impl Change {
     fn weight(&self) -> usize {
         match self {
+            Change::Chart { before, after } => before.xml.len() + after.xml.len() + 1024,
             Change::Cells { cells, .. } => cells.len() + 1,
             Change::Workbook { other } => other.weight(),
             Change::Meta(meta) => meta.weight(),
@@ -349,7 +358,38 @@ impl Workbook {
     }
 
     /// Apply an edit.
+    fn install_chart(&mut self, state: &ChartState) -> EditResult {
+        if let crate::model::Source::Xlsx(pkg) = &mut self.source {
+            pkg.opc.set(&state.chart.part, state.xml.clone());
+            // Shared drawings and chart tabs can reference the same part.
+            for chart in self.sheets.iter_mut().flat_map(|s| &mut s.charts) {
+                if chart.part == state.chart.part {
+                    chart.clone_from(&state.chart);
+                }
+            }
+        }
+        self.dirty = true;
+        EditResult { structure: true, ..EditResult::default() }
+    }
+
     pub fn apply(&mut self, op: Op) -> Result<EditResult, EditError> {
+        if let Op::FormatChart { sheet, index, title, colors } = op {
+            let Some(chart) = self.sheets.get(sheet).and_then(|s| s.charts.get(index)) else {
+                return refuse("This chart is no longer on the sheet.");
+            };
+            let crate::model::Source::Xlsx(pkg) = &self.source else {
+                return refuse("Chart editing requires an Excel workbook.");
+            };
+            let xml = pkg.opc.read(&chart.part).map_err(|e| EditError(e.to_string()))?;
+            let mut doc = pkg.opc.read_xml(&chart.part).map_err(|e| EditError(e.to_string()))?;
+            let updated = doc_opc::chart::edit_chart(&mut doc, &chart.part, title.as_deref(), &colors)
+                .map_err(|e| EditError(e.into()))?;
+            let before = Box::new(ChartState { xml, chart: chart.clone() });
+            let after = Box::new(ChartState { xml: doc.to_bytes(), chart: updated });
+            let result = self.install_chart(&after);
+            self.history.push(Change::Chart { before, after });
+            return Ok(result);
+        }
         let structural = matches!(
             op,
             Op::InsertRows { .. }
@@ -509,6 +549,7 @@ impl Workbook {
                     circular: self.calc.circular.clone(),
                 }
             }
+            Change::Chart { before, after } => self.install_chart(if undo { before } else { after }),
             Change::Workbook { other } => {
                 other.swap(self);
                 EditResult {

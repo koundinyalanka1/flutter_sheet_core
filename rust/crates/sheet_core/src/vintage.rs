@@ -758,12 +758,34 @@ mod tests {
         let mut sheet = vec![0x81, 1, 0, 0x91, 1, 0, 0, 4, 0, 0, 0, 0, 5, 16];
         sheet.extend([0; 8]);
         sheet.extend(42.5f64.to_le_bytes());
-        sheet.extend([0x0f, 5, 0, 0, 0, 0, 1, 0x92, 1, 0, 0x82, 1, 0]);
+        sheet.extend([0x0f, 5, 0, 0, 0, 0, 1]);
+        // BrtFmlaNum at C1 is A1*2. D1 uses an unsupported shared expression.
+        for (col, tokens) in [
+            (2u8, vec![0x44, 0, 0, 0, 0, 0, 0xc0, 0x1e, 2, 0, 0x05]),
+            (3, vec![0x01]),
+        ] {
+            sheet.extend([9, 26 + tokens.len() as u8, col, 0, 0, 0, 0, 0, 0, 0]);
+            sheet.extend(85f64.to_le_bytes());
+            sheet.extend([0, 0]);
+            sheet.extend((tokens.len() as u32).to_le_bytes());
+            sheet.extend(tokens);
+            sheet.extend([0; 4]);
+        }
+        sheet.extend([0x92, 1, 0, 0x82, 1, 0]);
         pkg.set("xl/worksheets/sheet1.bin", sheet.clone());
         let file = pkg.save().unwrap();
         let mut book = Workbook::open(file.clone(), "new.xlsb", DateOrder::Dmy).unwrap();
         let bytes = book.to_bytes(Format::Xlsx).unwrap();
-        let copy = Workbook::open(bytes, "copy.xlsx", DateOrder::Dmy).unwrap();
+        assert!(book.warnings.iter().any(|w| w.contains("stored results")));
+        let mut copy = Workbook::open(bytes, "copy.xlsx", DateOrder::Dmy).unwrap();
+        copy.apply(crate::edit::Op::SetCell {
+            sheet: 0,
+            at: CellRef::new(0, 0),
+            input: "18".into(),
+        })
+        .unwrap();
+        assert_eq!(copy.sheets[0].value(CellRef::new(0, 2)), Value::Number(36.));
+        assert_eq!(copy.sheets[0].value(CellRef::new(0, 3)), Value::Number(85.));
         let style = copy.sheets[0].cell(CellRef::new(0, 0)).unwrap().style;
         assert_eq!(copy.styles.get(style).num_fmt, "0.00%");
         assert_eq!(

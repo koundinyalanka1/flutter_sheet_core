@@ -1,6 +1,7 @@
 //! The worksheet function library.
 
 mod arrays;
+mod lambda;
 mod criteria;
 mod date;
 mod finance;
@@ -20,6 +21,13 @@ use crate::value::{CellError, Value};
 
 /// Call a worksheet function. None when the function is unknown.
 pub fn call(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval> {
+    if name == "ANCHORARRAY" {return Some(ev.anchor_array(args));}
+    if name == "SINGLE" {
+        let [arg] = args else { return Some(Eval::error(CellError::Value)); };
+        let arg=ev.eval(arg);
+        return Some(Eval::Value(ev.scalar(arg)));
+    }
+    if let Some(result)=lambda::call(ev,name,args) {return Some(result);}
     if name == "LET" {
         return Some(ev.let_value(args));
     }
@@ -61,6 +69,7 @@ pub fn names() -> &'static [&'static str] {
 }
 
 pub(crate) const KNOWN: &[&str] = &[
+    "LAMBDA", "BYROW", "BYCOL", "MAP", "REDUCE", "SCAN", "MAKEARRAY",
     "LET", "FILTER", "SORTBY", "VSTACK", "HSTACK", "SORT", "UNIQUE", "SEQUENCE", "TAKE", "DROP", "CHOOSECOLS", "CHOOSEROWS", "TOCOL", "TOROW",
     // logic
     "IF", "IFS", "IFERROR", "IFNA", "AND", "OR", "XOR", "NOT", "TRUE", "FALSE", "SWITCH",

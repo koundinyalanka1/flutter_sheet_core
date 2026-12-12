@@ -18,6 +18,7 @@ pub trait Grid {
     fn cells_in(&mut self, sheet: usize, range: Range) -> Vec<(CellRef, Value)>;
     /// The part of a sheet that holds anything (for whole rows/columns).
     fn used_range(&self, sheet: usize) -> Option<Range>;
+    fn spill_range(&self, _sheet: usize, _cell: CellRef) -> Option<Range> { None }
     fn sheet_index(&self, name: &str) -> Option<usize>;
     fn sheet_count(&self) -> usize;
     /// A defined name, as seen from `sheet`.
@@ -189,7 +190,7 @@ pub struct Evaluator<'g> {
     pub agg: u32,
 }
 
-fn local_name(name: &str) -> &str {
+pub(crate) fn local_name(name: &str) -> &str {
     if name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("_xlpm.")) { &name[6..] } else { name }
 }
 
@@ -237,6 +238,29 @@ impl<'g> Evaluator<'g> {
         };
         self.depth -= 1;
         result
+    }
+
+    pub(crate) fn anchor_array(&mut self, args: &[Expr]) -> Eval {
+        let [arg] = args else { return Eval::error(CellError::Value) };
+        let Eval::Ref(areas) = self.eval(arg) else { return Eval::error(CellError::Ref) };
+        let [a] = areas.as_slice() else { return Eval::error(CellError::Ref) };
+        if a.range.cell_count() != 1 {return Eval::error(CellError::Ref);}
+        let value = self.grid.value(a.sheet, a.range.start);
+        if matches!(value, Value::Error(CellError::Spill)) { return Eval::Value(value); }
+        match self.grid.spill_range(a.sheet, a.range.start) {
+            Some(range) => Eval::Ref(vec![SheetArea {sheet:a.sheet, range}]),
+            None => Eval::error(CellError::Ref),
+        }
+    }
+
+    /// Inline lambdas use lexical scope. Only the supplied arguments are
+    /// bound for this invocation. A nested LET cannot leak into the next row.
+    pub(crate) fn invoke(&mut self, params: &[String], body:&Expr, values: Vec<Eval>) -> Value {
+        let base=self.locals.len();
+        self.locals.extend(params.iter().cloned().zip(values));
+        let result=self.eval(body);
+        self.locals.truncate(base);
+        if self.is_multi(&result) { Value::Error(CellError::Calc) } else { self.scalar(result) }
     }
 
     pub(crate) fn let_value(&mut self, args: &[Expr]) -> Eval {

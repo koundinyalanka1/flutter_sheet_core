@@ -19,7 +19,7 @@ pub(super) fn call(ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Eval
     Some(run(ev, name, args).unwrap_or_else(Eval::error))
 }
 
-fn reserve(ev: &mut Evaluator, rows: usize, cols: usize) -> Result<usize, CellError> {
+pub(super) fn reserve(ev: &mut Evaluator, rows: usize, cols: usize) -> Result<usize, CellError> {
     if rows == 0 || cols == 0 {
         return Err(CellError::Calc);
     }
