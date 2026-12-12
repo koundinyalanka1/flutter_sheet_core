@@ -41,6 +41,42 @@ pub fn package(bytes: Vec<u8>, ext: &str, order: DateOrder) -> Result<Workbook> 
     import.finish()
 }
 
+// Numbers tables do not carry Excel column widths. Estimate the longest
+// line in digit widths, leaving room for padding. Bound long notes so a
+// single cell cannot push every other column off screen.
+fn label_width(text: &str) -> f64 {
+    let mut longest = 0;
+    let mut line = 0;
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r') {
+            line = 0;
+            continue;
+        }
+        line += match ch {
+            '\u{1100}'..='\u{115f}'
+            | '\u{2e80}'..='\u{a4cf}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff01}'..='\u{ff60}'
+            | '\u{1f300}'..='\u{1faff}'
+            | '\u{20000}'..='\u{3ffff}' => 2,
+            _ => 1,
+        };
+        if line >= 49 {
+            return 52.;
+        }
+        longest = longest.max(line);
+    }
+    f64::from(longest + 3)
+}
+
+#[test]
+fn numbers_label_width_uses_the_widest_line_and_caps_long_notes() {
+    assert_eq!(label_width("Beginning Balance"), 20.);
+    assert_eq!(label_width("A\r\n支払金額\nUSD"), 11.);
+    assert_eq!(label_width(&"W".repeat(10_000)), 52.);
+}
+
 fn numbers(pkg: &Package, order: DateOrder) -> Result<Workbook> {
     use crate::html::{clean_sheet_name, unique_sheet_name};
     use doc_iwork::{CellValue, Error};
@@ -88,21 +124,30 @@ fn numbers(pkg: &Package, order: DateOrder) -> Result<Workbook> {
                     (Value::Number(n), None)
                 }
             };
+            let width = match &value {
+                Value::Text(text) => label_width(text),
+                _ => format.map_or(0., |(_, width)| width),
+            };
             import.put(r, c, value)?;
-            if let Some((fmt, width)) = format {
-                let book = &mut import.book;
+            if width == 0. {
+                continue;
+            }
+            let book = &mut import.book;
+            let sheet = book.sheets.last_mut().ok_or_else(damaged)?;
+            if let Some((fmt, _)) = format {
                 let style = book.styles.intern(crate::style::CellStyle {
                     num_fmt: fmt.into(),
                     ..crate::style::CellStyle::base()
                 });
                 book.styles_changed = true;
-                let sheet = book.sheets.last_mut().ok_or_else(damaged)?;
                 sheet
                     .cell_mut(CellRef::new(r, c))
                     .ok_or_else(damaged)?
                     .style = style;
+            }
+            if width > sheet.col_width(c) {
                 let col = sheet.cols.entry(c).or_default();
-                col.width = Some(col.width.unwrap_or_default().max(width));
+                col.width = Some(width);
                 col.custom_width = true;
             }
         }

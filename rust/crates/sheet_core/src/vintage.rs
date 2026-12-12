@@ -563,6 +563,7 @@ mod tests {
             assert_eq!(format(2, 2), "[h]:mm:ss");
             assert_eq!(format(3, 1), "yyyy-mm-dd hh:mm:ss");
             assert_eq!(format(3, 2), "General");
+            assert_eq!(sheet.col_width(0), 17.);
             assert_eq!(sheet.cols[&1].width, Some(23.));
             let elapsed = sheet.cell(CellRef::new(2, 2)).unwrap();
             let edit = crate::display::edit_text(&saved, elapsed);
