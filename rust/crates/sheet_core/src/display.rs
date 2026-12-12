@@ -60,6 +60,9 @@ pub fn edit_text(wb: &Workbook, cell: &Cell) -> String {
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         Value::Error(e) => e.as_str().into(),
         Value::Number(n) => {
+            if fmt.is_elapsed() {
+                return elapsed_for_editing(*n);
+            }
             if fmt.is_date() {
                 if let Some(text) = date_for_editing(*n, wb) {
                     return text;
@@ -71,6 +74,21 @@ pub fn edit_text(wb: &Workbook, cell: &Cell) -> String {
             number_to_text(*n)
         }
     }
+}
+
+// The time parser accepts up to four hour digits. Keep longer, negative
+// or higher-precision values editable as days instead of inventing a date.
+fn elapsed_for_editing(days: f64) -> String {
+    let millis = (days * 86_400_000.).round();
+    if !(0.0..36_000_000_000.).contains(&millis) || (millis / 86_400_000. - days).abs() > 1e-12 {
+        return number_to_text(days);
+    }
+    let ms = millis as u64;
+    let mut text = format!("{}:{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    if !ms.is_multiple_of(1000) {
+        text.push_str(&format!(".{:03}", ms % 1000));
+    }
+    text
 }
 
 fn date_for_editing(n: f64, wb: &Workbook) -> Option<String> {

@@ -526,7 +526,8 @@ mod tests {
     fn numbers_creates_separate_sheets_and_keeps_cached_values_in_place() {
         let model = r#"<tabular-model name="Prices: USD"><grid numcols="3" numrows="8"><datasource>
         <t ct="0"><ct s="=not_a_formula"/></t><f ct="258"><fo fs="=3*2"/><r><rn v="6"/></r></f>
-        <cb ct="254" v="1"/><d cell-date="0"/></datasource></grid></tabular-model>"#;
+        <cb ct="254" v="1"/><d cell-date="0"/><du du="129600"/>
+        <d ct="255" cell-date="43200"/><du du="-86400"/></datasource></grid></tabular-model>"#;
         let package = |data: &str| {
             let mut pkg = doc_opc::Package::empty();
             pkg.set("index.xml",format!(r#"<document><workspace-array><workspace workspace-name="Home"><page-info>{data}</page-info></workspace></workspace-array>
@@ -548,6 +549,28 @@ mod tests {
             assert_eq!(value(1, 2), Value::Number(6.));
             assert_eq!(value(2, 0), Value::Bool(true));
             assert_eq!(value(2, 1), Value::Number(36892.));
+            assert_eq!(value(2, 2), Value::Number(1.5));
+            assert_eq!(value(3, 1), Value::Number(36892.5));
+            assert_eq!(value(3, 2), Value::Number(-1.));
+            let format = |r, c| {
+                saved
+                    .styles
+                    .get(sheet.cell(CellRef::new(r, c)).unwrap().style)
+                    .num_fmt
+                    .as_str()
+            };
+            assert_eq!(format(2, 1), "yyyy-mm-dd");
+            assert_eq!(format(2, 2), "[h]:mm:ss");
+            assert_eq!(format(3, 1), "yyyy-mm-dd hh:mm:ss");
+            assert_eq!(format(3, 2), "General");
+            assert_eq!(sheet.cols[&1].width, Some(23.));
+            let elapsed = sheet.cell(CellRef::new(2, 2)).unwrap();
+            let edit = crate::display::edit_text(&saved, elapsed);
+            assert_eq!(edit, "36:00:00");
+            assert!(matches!(
+                crate::input::parse_input(&edit, &saved.format_options()),
+                crate::input::Input::Number(n, _) if n == 1.5
+            ));
         }
         for data in [
             "".into(),

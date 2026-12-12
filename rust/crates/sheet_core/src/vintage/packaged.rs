@@ -54,8 +54,9 @@ fn numbers(pkg: &Package, order: DateOrder) -> Result<Workbook> {
     let mut import = Import::new(order, "numbers");
     import.book.sheets.clear();
     import.book.warnings.push(
-        "Each table becomes a worksheet. Dates and durations may appear as numbers. Saved formula results may be out of date. Charts, controls and unsupported cells are omitted.".into(),
+        "Each table becomes a worksheet. Dates and durations use standard formats. Saved formula results may be out of date. Charts, controls and unsupported cells are omitted.".into(),
     );
+    let mut unformatted_time = false;
     for table in tables {
         let label = if table.sheet.is_empty() || table.name == table.sheet {
             table.name
@@ -65,13 +66,49 @@ fn numbers(pkg: &Package, order: DateOrder) -> Result<Workbook> {
         let name = unique_sheet_name(&import.book, &clean_sheet_name(&label));
         import.sheet(name, 0)?;
         for (r, c, cell) in table.cells {
-            let value = match cell {
-                CellValue::Number(n) => Value::Number(n),
-                CellValue::Bool(b) => Value::Bool(b),
-                CellValue::Text(t) => Value::text(t),
+            let (value, format) = match cell {
+                CellValue::Number(n) => (Value::Number(n), None),
+                CellValue::Bool(b) => (Value::Bool(b), None),
+                CellValue::Text(t) => (Value::text(t), None),
+                CellValue::DateTime(n)
+                    if (1.0..crate::datetime::MAX_DATE_SERIAL + 1.).contains(&n) =>
+                {
+                    let display = if n.fract() == 0. {
+                        ("yyyy-mm-dd", 13.)
+                    } else {
+                        ("yyyy-mm-dd hh:mm:ss", 23.)
+                    };
+                    (Value::Number(n), Some(display))
+                }
+                CellValue::Duration(n) if (0.0..=crate::datetime::MAX_DATE_SERIAL).contains(&n) => {
+                    (Value::Number(n), Some(("[h]:mm:ss", 17.)))
+                }
+                CellValue::DateTime(n) | CellValue::Duration(n) => {
+                    unformatted_time = true;
+                    (Value::Number(n), None)
+                }
             };
             import.put(r, c, value)?;
+            if let Some((fmt, width)) = format {
+                let book = &mut import.book;
+                let style = book.styles.intern(crate::style::CellStyle {
+                    num_fmt: fmt.into(),
+                    ..crate::style::CellStyle::base()
+                });
+                book.styles_changed = true;
+                let sheet = book.sheets.last_mut().ok_or_else(damaged)?;
+                sheet
+                    .cell_mut(CellRef::new(r, c))
+                    .ok_or_else(damaged)?
+                    .style = style;
+                let col = sheet.cols.entry(c).or_default();
+                col.width = Some(col.width.unwrap_or_default().max(width));
+                col.custom_width = true;
+            }
         }
+    }
+    if unformatted_time {
+        import.book.warnings.push("Some dates or durations fall outside the XLSX display range and appear as numbers of days.".into());
     }
     import.finish()
 }

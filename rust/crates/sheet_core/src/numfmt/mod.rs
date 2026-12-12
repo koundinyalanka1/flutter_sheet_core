@@ -94,6 +94,11 @@ impl NumberFormat {
         self.sections.first().is_some_and(|s| s.is_date)
     }
 
+    /// Whether this value is an interval, even when it spans several days.
+    pub(crate) fn is_elapsed(&self) -> bool {
+        self.sections.first().is_some_and(has_elapsed_fields)
+    }
+
     /// Whether the format is `@`: entries are kept as text.
     pub fn is_text(&self) -> bool {
         self.sections.len() == 1 && self.sections[0].tokens.iter().any(|t| matches!(t, Token::At))
@@ -579,14 +584,17 @@ fn format_fraction(section: &Section, value: f64, minus: bool) -> String {
     out
 }
 
-fn format_date(section: &Section, n: f64, options: &FormatOptions) -> String {
-    let elapsed = section.tokens.iter().any(|t| {
+fn has_elapsed_fields(section: &Section) -> bool {
+    section.tokens.iter().any(|t| {
         matches!(
             t,
             Token::ElapsedHours(_) | Token::ElapsedMinutes(_) | Token::ElapsedSeconds(_)
         )
-    });
-    if n < 0.0 || (!elapsed && n > datetime::MAX_DATE_SERIAL + 0.999_999) {
+    })
+}
+
+fn format_date(section: &Section, n: f64, options: &FormatOptions) -> String {
+    if n < 0.0 || (!has_elapsed_fields(section) && n > datetime::MAX_DATE_SERIAL + 0.999_999) {
         return "#".repeat(11);
     }
     let sub_digits = section
