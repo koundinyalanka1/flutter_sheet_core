@@ -408,6 +408,14 @@ fn write_workbook_part(wb: &Workbook, pkg: &mut Package) -> Result<(), SheetErro
             "r".to_owned()
         }
     };
+    // Conversion copies serial numbers unchanged. A new workbook otherwise
+    // defaults to 1900 and would shift dates from Mac sheets by 1,462 days.
+    if wb.date1904 {
+        let props = child_or_insert(&mut doc.root, "workbookPr", WORKBOOK_ORDER, ns::S, &prefix);
+        if props.attr(ns::NONE, "date1904").is_none() {
+            props.set_attr("date1904", ns::NONE, "1");
+        }
+    }
     // <sheets>
     let sheets = child_or_insert(&mut doc.root, "sheets", WORKBOOK_ORDER, ns::S, &prefix);
     sheets.children.clear();

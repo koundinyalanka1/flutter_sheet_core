@@ -78,21 +78,29 @@ pub fn decompile(rgce: &[u8], base: CellRef, shared: bool, names: &Names) -> Opt
     decode(rgce, base, shared, names, None)
 }
 
-/// BIFF5 uses single-byte strings and packs relative flags into the row.
+/// Excel 2–95 uses single-byte strings and packs relative flags into the row.
 /// Keep local worksheet expressions only. Shared formulas, names and
 /// external references have different token layouts and need their cache.
-pub(crate) fn biff5(record: &[u8], enc: doc_encoding::Encoding) -> Option<String> {
-    let size = u16_at(record, 20)? as usize;
+pub(crate) fn early(record: &[u8], bof: u16, enc: doc_encoding::Encoding) -> Option<String> {
+    // FORMULA headers differ even when the record ID is the same (2 and 5).
+    let (version, start, size) = match bof {
+        0x0009 => (2, 17, usize::from(*record.get(16)?)),
+        0x0209 => (3, 18, usize::from(u16_at(record, 16)?)),
+        0x0409 => (4, 18, usize::from(u16_at(record, 16)?)),
+        0x0809 if u16_at(record, 14)? & 8 == 0 => (5, 22, usize::from(u16_at(record, 20)?)),
+        _ => return None,
+    };
     if !(1..=2048).contains(&size) {
         return None;
     }
     let names = Names { sheets: &[], xti: &[], defined: &[], external: &|_, _| None };
-    decode(record.get(22..22 + size)?, CellRef::new(0, 0), false, &names, Some(Local::Biff5(enc)))
+    decode(record.get(start..start + size)?, CellRef::new(0, 0), false, &names,
+        Some(Local::Early { enc, version }))
 }
 
 #[derive(Clone, Copy)]
 enum Local {
-    Biff5(doc_encoding::Encoding),
+    Early { enc: doc_encoding::Encoding, version: u8 },
     Binary,
 }
 
@@ -122,7 +130,7 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
             }
             if ptg == 0x17 {
                 let text = match format {
-                    Local::Biff5(enc) => {
+                    Local::Early { enc, .. } => {
                         let count = *b.get(i)? as usize;
                         let value = enc.decode(b.get(i+1..i+1+count)?).text;
                         i += 1+count;
@@ -144,7 +152,7 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
                 let mut parts = Vec::with_capacity(count);
                 for n in 0..count {
                     let (row, col) = match format {
-                        Local::Biff5(_) => {
+                        Local::Early { .. } => {
                             let row = u16_at(b,i+2*n)?;
                             let col = *b.get(i+2*count+n)? as u16;
                             ((row & 0x3fff) as u32, col | (row & 0xc000))
@@ -225,11 +233,18 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
             }
             0x19 => {
                 let kind = *b.get(i)?;
-                let data = u16_at(b, i + 1)? as usize;
-                i += 3;
+                if legacy.is_some() && !matches!(kind, 1 | 2 | 4 | 8 | 0x10 | 0x40 | 0x41) {
+                    return None;
+                }
+                // BIFF2 stores the attribute data and CHOOSE jumps in bytes.
+                let (data, width) = if matches!(legacy, Some(Local::Early { version: 2, .. })) {
+                    (*b.get(i + 1)? as usize, 1)
+                } else {
+                    (u16_at(b, i + 1)? as usize, 2)
+                };
+                i += 1 + width;
                 if kind & 0x04 != 0 {
-                    // CHOOSE's jump table.
-                    i += 2 * (data + 1);
+                    i += width * (data + 1);
                 }
                 if kind & 0x10 != 0 {
                     let v = stack.pop()?;
@@ -263,20 +278,24 @@ fn decode(rgce: &[u8], base: CellRef, shared: bool, names: &Names, legacy: Optio
                 return None;
             }
             0x21 | 0x22 => {
+                let short = matches!(legacy, Some(Local::Early { version: 2 | 3, .. }));
+                let index = |pos| if short { b.get(pos).copied().map(u16::from) } else { u16_at(b, pos) };
+                let width = if short { 1 } else { 2 };
                 let (argc, tab) = if ptg == 0x21 {
-                    let tab = u16_at(b, i)?;
-                    i += 2;
+                    let tab = index(i)?;
+                    i += width;
                     let (_, n) = super::ftab::function(tab)?;
                     if n < 0 {
                         return None;
                     }
                     (n as usize, tab)
                 } else {
-                    let argc = (*b.get(i)? & 0x7F) as usize;
-                    let raw = u16_at(b, i + 1)?;
-                    if legacy.is_some() && raw & 0x8000 != 0 { return None; }
+                    let count = *b.get(i)?;
+                    let argc = (count & 0x7F) as usize;
+                    let raw = index(i + 1)?;
+                    if legacy.is_some() && (raw & 0x8000 != 0 || count & 0x80 != 0) { return None; }
                     let tab = raw & 0x7FFF;
-                    i += 3;
+                    i += 1 + width;
                     (argc, tab)
                 };
                 if legacy.is_some() && !crate::formula::functions::is_known(super::ftab::function(tab)?.0) {

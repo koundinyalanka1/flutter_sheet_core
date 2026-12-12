@@ -1,5 +1,5 @@
 //! Import older spreadsheets as a separate workbook. Decode supported
-//! local BIFF5 formulas. Never follow links or execute macros or queries.
+//! local BIFF2–5 formulas. Never follow links or execute macros or queries.
 use crate::numfmt::DateOrder;
 use crate::refs::{MAX_COLS, MAX_ROWS};
 use crate::{Cell, CellRef, Imported, Sheet, SheetError, Value, Workbook};
@@ -401,10 +401,11 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
     let mut formats = std::collections::HashMap::new();
     let mut xfs = Vec::new();
     let mut cached = 0usize;
-    if biff5 {
-        import.book.warnings.clear();
-        import.book.warnings.push("Excel 5/95 import keeps supported local formulas, number formats and sizes. Linked data, charts and some styling are omitted. Save a new XLSX copy.".into());
-    }
+    let version = if biff5 { "5/95" } else { "2–4" };
+    import.book.warnings.clear();
+    import.book.warnings.push(format!(
+        "Excel {version} import keeps supported local formulas, number formats and sizes. Linked data, charts and some styling are omitted. Save a new XLSX copy."
+    ));
     let mut enc = Encoding::WINDOWS_1252;
     let mut sheets = vec![];
     match word(head, 2)? {
@@ -465,6 +466,10 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
         if word(head, 2)? != 0x10 {
             return Err(damaged());
         }
+        // Before BIFF5, FORMAT records are an ordered, sheet-local list.
+        // BIFF2 cells repeat the format index in the cell attributes.
+        let mut local_styles = Vec::new();
+        let mut local_xfs = Vec::new();
         let mut pending = None;
         loop {
             let (id, b) = record(&mut stream)?;
@@ -479,13 +484,48 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                 enc = Encoding::from_code_page(word(b, 0)? as u32).unwrap_or(enc);
                 continue;
             }
-            if biff5 && matches!(id, 0x7d | 0x208 | 0x55 | 0x225) {
+            match (bof, id) {
+                (_, 0x22) => {
+                    import.book.date1904 = word(b, 0)? != 0;
+                    continue;
+                }
+                (9 | 0x209, 0x1e) | (0x409, 0x41e) if local_styles.len() < 256 => {
+                    let pos = if bof == 0x409 { 2 } else { 0 };
+                    let n = *b.get(pos).ok_or_else(damaged)? as usize;
+                    let raw = b.get(pos + 1..pos + 1 + n).ok_or_else(damaged)?;
+                    let num_fmt = enc.decode(raw).text;
+                    let style = if num_fmt.is_empty() || num_fmt.eq_ignore_ascii_case("General") {
+                        0
+                    } else {
+                        import.book.styles_changed = true;
+                        import.book.styles.intern(crate::style::CellStyle {
+                            num_fmt,
+                            ..crate::style::CellStyle::base()
+                        })
+                    };
+                    local_styles.push(style);
+                    continue;
+                }
+                (0x209, 0x243) | (0x409, 0x443) if local_xfs.len() < 4096 => {
+                    local_xfs.push(*b.get(1).ok_or_else(damaged)? as usize);
+                    continue;
+                }
+                _ => {}
+            }
+            if matches!(id, 0x7d | 0x208 | 0x55 | 0x225)
+                || (bof == 9 && matches!(id, 0x24 | 8 | 0x25))
+            {
                 let sheet = import.book.sheets.last_mut().ok_or_else(damaged)?;
                 match id {
-                    0x7d if b.len() >= 10 => {
-                        let width = f64::from(word(b, 4)?) / 256.;
-                        let hidden = word(b, 8)? & 1 != 0;
-                        for col in word(b, 0)?..=word(b, 2)?.min(255) {
+                    0x24 | 0x7d if id == 0x24 || b.len() >= 10 => {
+                        let (first, last, width, hidden) = if id == 0x24 {
+                            let [start, end] = bytes(b, 0)?;
+                            (u16::from(start), u16::from(end), word(b, 2)?, false)
+                        } else {
+                            (word(b, 0)?, word(b, 2)?, word(b, 4)?, word(b, 8)? & 1 != 0)
+                        };
+                        let width = f64::from(width) / 256.;
+                        for col in first..=last.min(255) {
                             column_budget = column_budget.checked_sub(1).ok_or_else(large)?;
                             let info = sheet.cols.entry(col as u32).or_default();
                             info.width = Some(width.min(255.));
@@ -493,9 +533,14 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                             info.hidden = hidden;
                         }
                     }
-                    0x208 if b.len() >= 14 => {
-                        let flags = word(b, 12)?;
+                    8 | 0x208 if id == 8 || b.len() >= 14 => {
                         let height = word(b, 6)?;
+                        let flags = if id == 8 {
+                            if height & 0x8000 != 0 { continue; }
+                            0x40
+                        } else {
+                            word(b, 12)?
+                        };
                         if flags & 0x60 != 0 {
                             let info = sheet.rows.entry(word(b, 0)? as u32).or_default();
                             info.hidden = flags & 0x20 != 0;
@@ -506,8 +551,9 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                         }
                     }
                     0x55 => sheet.default_col_width = f64::from(word(b, 0)?.min(254)) + 0.71,
-                    0x225 => {
-                        sheet.default_row_height = (f64::from(word(b, 2)?) / 20.).clamp(1., 409.)
+                    0x25 | 0x225 => {
+                        let height = if id == 0x25 { word(b, 0)? & 0x7fff } else { word(b, 2)? };
+                        sheet.default_row_height = (f64::from(height) / 20.).clamp(1., 409.)
                     }
                     _ => {}
                 }
@@ -594,27 +640,31 @@ pub fn biff(data: &[u8], order: DateOrder) -> Result<Workbook> {
                 _ => real(b, at)?,
             };
             import.put(r, c, val)?;
-            if biff5 {
-                let cell = import
-                    .book
-                    .sheets
-                    .last_mut()
-                    .and_then(|s| s.cell_mut(CellRef::new(r, c)))
-                    .ok_or_else(damaged)?;
-                cell.style = styles.get(word(b, 4)? as usize).copied().unwrap_or(0);
-                if id == 6 {
-                    let formula = crate::xls::formula::biff5(b, enc)
-                        .map(|text| crate::model::Formula::new(&text))
-                        .filter(|f| f.expr.is_some());
-                    if let Some(f) = formula {
-                        import.text = import.text.checked_add(f.text.len()).ok_or_else(large)?;
-                        if import.text > import.book.limits.max_string_bytes {
-                            return Err(large());
-                        }
-                        cell.formula = Some(Box::new(f));
-                    } else {
-                        cached += 1;
+            let cell = import.book.sheets.last_mut()
+                .and_then(|s| s.cell_mut(CellRef::new(r, c)))
+                .ok_or_else(damaged)?;
+            let xf = word(b, 4)? as usize;
+            cell.style = match bof {
+                9 => local_styles.get((b[5] & 0x3f) as usize),
+                0x209 | 0x409 => local_xfs.get(xf).and_then(|&i| local_styles.get(i)),
+                _ => styles.get(xf),
+            }.copied().unwrap_or(0);
+            if matches!(id, 6 | 0x206 | 0x406) {
+                let formula = match (bof, id) {
+                    (9 | 0x809, 6) | (0x209, 0x206) | (0x409, 0x406) =>
+                        crate::xls::formula::early(b, bof, enc),
+                    _ => None,
+                }
+                .map(|text| crate::model::Formula::new(&text))
+                .filter(|f| f.expr.is_some());
+                if let Some(f) = formula {
+                    import.text = import.text.checked_add(f.text.len()).ok_or_else(large)?;
+                    if import.text > import.book.limits.max_string_bytes {
+                        return Err(large());
                     }
+                    cell.formula = Some(Box::new(f));
+                } else {
+                    cached += 1;
                 }
             }
         }
@@ -843,6 +893,93 @@ mod tests {
         ]
         .concat()
     }
+    #[test]
+    fn excel_2_to_4_keep_local_formulas_formats_and_sizes_in_xlsx() {
+        use crate::edit::Op;
+        for (bof, formula_id) in [(9, 6), (0x209, 0x206), (0x409, 0x406)] {
+            let two = bof == 9;
+            let four = bof == 0x409;
+            let header = |r, c, style| {
+                if two { vec![r, 0, c, 0, 0, style, 0] } else { vec![r, 0, c, 0, style, 0] }
+            };
+            let number = |r, n: f64| {
+                let mut v = header(r, 0, 0);
+                v.extend(n.to_le_bytes());
+                rec(if two { 3 } else { 0x203 }, &v)
+            };
+            let formula = |col, tokens: &[u8], cached: f64| {
+                let mut v = header(0, col, 1);
+                v.extend(cached.to_le_bytes());
+                v.resize(16, 0);
+                v.push(tokens.len() as u8);
+                if !two { v.push(0); }
+                v.extend(tokens);
+                rec(formula_id, &v)
+            };
+            let mut file = rec(bof, &[0, 0, 16, 0, 0, 0]);
+            file.extend(rec(0x22, &[1, 0]));
+            for code in ["General", "0.00%", "yyyy-mm-dd"] {
+                let mut fmt = if four { vec![0, 0] } else { Vec::new() };
+                fmt.push(code.len() as u8);
+                fmt.extend(code.as_bytes());
+                file.extend(rec(if four { 0x41e } else { 0x1e }, &fmt));
+            }
+            if two {
+                file.extend(rec(0x24, &[0, 1, 0, 18]));
+                file.extend(rec(8, &[0, 0, 0, 0, 5, 0, 144, 1, 0, 0, 0, 0, 0]));
+            } else {
+                for index in 0..3 {
+                    let mut xf = [0; 12];
+                    xf[1] = index;
+                    file.extend(rec(if four { 0x443 } else { 0x243 }, &xf));
+                }
+                file.extend(rec(0x7d, &[0, 0, 1, 0, 0, 18, 0, 0, 0, 0, 0, 0]));
+                file.extend(rec(0x208, &[0, 0, 0, 0, 5, 0, 144, 1, 0, 0, 0, 0, 64, 1, 0, 0]));
+            }
+            file.extend(number(0, 0.25));
+            file.extend(number(1, 0.5));
+            let mut date = header(2, 0, 2);
+            date.extend(1f64.to_le_bytes());
+            file.extend(rec(if two { 3 } else { 0x203 }, &date));
+            // SUM(A1:A2), ABS(A1) and the single-argument SUM shortcut.
+            let area = [0x25, 0, 0xc0, 1, 0xc0, 0, 0];
+            let mut sum = area.to_vec();
+            sum.extend([0x22, 1, 4]);
+            let mut abs = vec![0x44, 0, 0xc0, 0, 0x41, 24];
+            if four { sum.push(0); abs.push(0); }
+            let mut attr = area.to_vec();
+            attr.extend([0x19, 0x10, 0]);
+            if !two { attr.push(0); }
+            file.extend(formula(1, &sum, 0.75));
+            file.extend(formula(2, &abs, 0.25));
+            file.extend(formula(3, &attr, 0.75));
+            file.extend(formula(4, &[0x23, 0, 0], 98.));
+            file.extend(formula(5, &[0x44, 0], 99.));
+            file.extend(rec(10, &[]));
+            let mut book = Workbook::open(file, "totals.xls", DateOrder::Dmy).unwrap();
+            assert!(!book.writes_back());
+            assert!(book.warnings.iter().any(|w| w.contains("2 unsupported formulas")));
+            let copy = book.to_bytes(Format::Xlsx).unwrap();
+            let mut saved = Workbook::open(copy, "totals.xlsx", DateOrder::Dmy).unwrap();
+            assert!(saved.date1904);
+            let date = saved.sheets[0].cell(CellRef::new(2, 0)).unwrap();
+            assert_eq!(saved.styles.get(date.style).num_fmt, "yyyy-mm-dd");
+            assert_eq!(date.value, Value::Number(1.));
+            assert_eq!(saved.sheets[0].col_width(1), 18.);
+            assert_eq!(saved.sheets[0].rows[&0].height, Some(20.));
+            let style = saved.sheets[0].cell(CellRef::new(0, 1)).unwrap().style;
+            assert_eq!(saved.styles.get(style).num_fmt, "0.00%");
+            saved.apply(Op::SetCell {
+                sheet: 0, at: CellRef::new(0, 0), input: "-0.125".into(),
+            }).unwrap();
+            for (i, n) in [0.375, 0.125, 0.375, 98., 99.].into_iter().enumerate() {
+                let cell = saved.sheets[0].cell(CellRef::new(0, i as u32 + 1)).unwrap();
+                assert_eq!(cell.formula.is_some(), i < 3, "BOF {bof:x} col {i}");
+                assert_eq!(cell.value, Value::Number(n), "BOF {bof:x} col {i}");
+            }
+        }
+    }
+
     #[test]
     fn biff5_live_formula_and_unsupported_cache() {
         let formula = |col, tokens: &[u8]| {
